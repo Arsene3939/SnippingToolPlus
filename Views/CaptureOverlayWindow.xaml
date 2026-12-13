@@ -1,0 +1,418 @@
+<Window x:Class="SnippingToolPlus.Views.CaptureOverlayWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        WindowStyle="None"
+        AllowsTransparency="True"
+        Background="Transparent"
+        Topmost="True"
+        ShowInTaskbar="False"
+        ResizeMode="NoResize"
+        PreviewKeyDown="Window_PreviewKeyDown">
+
+    <Grid x:Name="RootGrid" Background="Transparent"
+          MouseLeftButtonDown="RootGrid_MouseLeftButtonDown"
+          MouseMove="RootGrid_MouseMove"
+          MouseLeftButtonUp="RootGrid_MouseLeftButtonUp">
+
+        <!-- Frozen desktop bitmap (visible in Screenshot mode, hidden in Recording mode so live screen shows!) -->
+        <Image x:Name="FrozenScreenImage" Stretch="Fill" Visibility="Collapsed" IsHitTestVisible="False"/>
+
+        <!-- Native SmokeOverlayBrush with transparent cutout -->
+        <Path x:Name="DimOverlayPath" Fill="{StaticResource SmokeOverlayBrush}" IsHitTestVisible="False"/>
+
+        <!-- Window / Monitor Hover Highlight -->
+        <Border x:Name="WindowHoverBorder" Visibility="Collapsed" IsHitTestVisible="False"
+                BorderBrush="{StaticResource AccentBrush}" BorderThickness="2.5"
+                Background="#2060CDFF" HorizontalAlignment="Left" VerticalAlignment="Top"/>
+
+        <!-- Freeform Lasso Path (Screenshot Freeform mode) -->
+        <Canvas x:Name="FreeformCanvas" IsHitTestVisible="False">
+            <Polyline x:Name="FreeformPolyline" Stroke="{StaticResource AccentBrush}" StrokeThickness="2"
+                      StrokeLineJoin="Round" Fill="#2660CDFF" Visibility="Collapsed"/>
+        </Canvas>
+
+        <!-- Selection Rectangle + Live Markup Canvas + 8 Handles -->
+        <Canvas x:Name="SelectionCanvas" IsHitTestVisible="True">
+            <!-- Live Markup Interactive Region (clipped to selection box when Quick Markup is active!) -->
+            <Grid x:Name="LiveMarkupRegion" Visibility="Collapsed" ClipToBounds="True" Background="Transparent">
+                <InkCanvas x:Name="OverlayInkCanvas" Background="Transparent"/>
+                <Canvas x:Name="OverlayShapesCanvas" Background="Transparent" IsHitTestVisible="False"
+                        MouseLeftButtonDown="ShapesCanvas_MouseLeftButtonDown"
+                        MouseMove="ShapesCanvas_MouseMove"
+                        MouseLeftButtonUp="ShapesCanvas_MouseLeftButtonUp"/>
+            </Grid>
+
+            <!-- Selection Border (dashed white in Live Markup, solid white otherwise) -->
+            <Rectangle x:Name="SelectionBorder" Visibility="Collapsed"
+                       Stroke="#FFFFFFFF" StrokeThickness="1.5"
+                       Fill="Transparent" IsHitTestVisible="False"/>
+
+            <!-- Dimensions Tooltip -->
+            <Border x:Name="SizeBadge" Visibility="Collapsed" IsHitTestVisible="False"
+                    Background="{StaticResource AcrylicPillBrush}" BorderBrush="{StaticResource BorderStrongBrush}"
+                    BorderThickness="1" CornerRadius="4" Padding="7,3">
+                <TextBlock x:Name="SizeBadgeText" Text="1920 × 1080"
+                           FontFamily="{StaticResource UiFont}" FontSize="12"
+                           Foreground="{StaticResource TextPrimaryBrush}"/>
+            </Border>
+
+            <!-- 8 handles (bold white resize handles matching native Quick Markup / Recording) -->
+            <Border x:Name="H_TL" Width="14" Height="14" CornerRadius="3" Background="White" BorderBrush="{StaticResource AccentBrush}" BorderThickness="1.5" Cursor="SizeNWSE" Visibility="Collapsed" Tag="TL"/>
+            <Border x:Name="H_TC" Width="22" Height="7"  CornerRadius="3" Background="White" BorderBrush="{StaticResource AccentBrush}" BorderThickness="1"   Cursor="SizeNS"   Visibility="Collapsed" Tag="TC"/>
+            <Border x:Name="H_TR" Width="14" Height="14" CornerRadius="3" Background="White" BorderBrush="{StaticResource AccentBrush}" BorderThickness="1.5" Cursor="SizeNESW" Visibility="Collapsed" Tag="TR"/>
+            <Border x:Name="H_ML" Width="7"  Height="22" CornerRadius="3" Background="White" BorderBrush="{StaticResource AccentBrush}" BorderThickness="1"   Cursor="SizeWE"   Visibility="Collapsed" Tag="ML"/>
+            <Border x:Name="H_MR" Width="7"  Height="22" CornerRadius="3" Background="White" BorderBrush="{StaticResource AccentBrush}" BorderThickness="1"   Cursor="SizeWE"   Visibility="Collapsed" Tag="MR"/>
+            <Border x:Name="H_BL" Width="14" Height="14" CornerRadius="3" Background="White" BorderBrush="{StaticResource AccentBrush}" BorderThickness="1.5" Cursor="SizeNESW" Visibility="Collapsed" Tag="BL"/>
+            <Border x:Name="H_BC" Width="22" Height="7"  CornerRadius="3" Background="White" BorderBrush="{StaticResource AccentBrush}" BorderThickness="1"   Cursor="SizeNS"   Visibility="Collapsed" Tag="BC"/>
+            <Border x:Name="H_BR" Width="14" Height="14" CornerRadius="3" Background="White" BorderBrush="{StaticResource AccentBrush}" BorderThickness="1.5" Cursor="SizeNWSE" Visibility="Collapsed" Tag="BR"/>
+        </Canvas>
+
+        <!-- ==================== TOP FLOATING OVERLAY TOOLBAR (ScreenshotOverlayToolbar / RecordingOverlayToolbar) ==================== -->
+        <Canvas x:Name="ToolbarCanvas">
+            <Border x:Name="FloatingToolbar"
+                    Background="{StaticResource AcrylicPillBrush}"
+                    BorderBrush="{StaticResource BorderStrongBrush}"
+                    BorderThickness="1" CornerRadius="8" Padding="8,6">
+                <Border.Effect>
+                    <DropShadowEffect BlurRadius="24" ShadowDepth="6" Opacity="0.55" Color="Black"/>
+                </Border.Effect>
+
+                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+
+                    <!-- 1. Native CaptureModeToggleSwitch [ 📷 截圖 | 🎥 錄影 ] -->
+                    <Border Background="#FF222222" BorderBrush="{StaticResource BorderSubtleBrush}"
+                            BorderThickness="1" CornerRadius="6" Padding="2" Margin="0,0,8,0">
+                        <StackPanel Orientation="Horizontal">
+                            <Button x:Name="ModeCameraBtn" Style="{StaticResource AppBarIconButton}"
+                                    Width="36" Height="28" MinWidth="36" Padding="0"
+                                    Click="ModeCameraBtn_Click" ToolTip="截圖模式">
+                                <Grid Width="36" Height="28">
+                                    <Border x:Name="CameraActiveBg" CornerRadius="4" Background="#FF3A3A3A" Visibility="Visible"/>
+                                    <TextBlock Text="&#xE722;" FontFamily="{StaticResource IconFont}" FontSize="14"
+                                               HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                    <Border x:Name="CameraIndicator" Width="14" Height="2.5" CornerRadius="1.2"
+                                            Background="{StaticResource AccentBrush}"
+                                            HorizontalAlignment="Center" VerticalAlignment="Bottom" Margin="0,0,0,2"/>
+                                </Grid>
+                            </Button>
+
+                            <Button x:Name="ModeVideoBtn" Style="{StaticResource AppBarIconButton}"
+                                    Width="36" Height="28" MinWidth="36" Padding="0"
+                                    Click="ModeVideoBtn_Click" ToolTip="螢幕錄製模式 (60/120 FPS)">
+                                <Grid Width="36" Height="28">
+                                    <Border x:Name="VideoActiveBg" CornerRadius="4" Background="#FF3A3A3A" Visibility="Collapsed"/>
+                                    <TextBlock Text="&#xE714;" FontFamily="{StaticResource IconFont}" FontSize="14"
+                                               HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                    <Border x:Name="VideoIndicator" Width="14" Height="2.5" CornerRadius="1.2"
+                                            Background="{StaticResource AccentBrush}" Visibility="Collapsed"
+                                            HorizontalAlignment="Center" VerticalAlignment="Bottom" Margin="0,0,0,2"/>
+                                </Grid>
+                            </Button>
+                        </StackPanel>
+                    </Border>
+
+                    <!-- 2. Native SnippingModeComboBox (矩形 / 視窗 / 全螢幕 / 任意形狀) -->
+                    <ComboBox x:Name="OverlayModeComboBox" Style="{StaticResource WinUIComboBox}"
+                              Width="126" Height="32" ToolTip="選擇擷取模式"
+                              SelectionChanged="OverlayModeComboBox_SelectionChanged">
+                        <ComboBoxItem x:Name="ModeItemRect" Tag="0">
+                            <StackPanel Orientation="Horizontal">
+                                <TextBlock Text="&#xF407;" FontFamily="{StaticResource IconFont}" FontSize="13" VerticalAlignment="Center" Margin="0,0,8,0"/>
+                                <TextBlock Text="矩形" VerticalAlignment="Center"/>
+                            </StackPanel>
+                        </ComboBoxItem>
+                        <ComboBoxItem x:Name="ModeItemWindow" Tag="1">
+                            <StackPanel Orientation="Horizontal">
+                                <TextBlock Text="&#xE737;" FontFamily="{StaticResource IconFont}" FontSize="13" VerticalAlignment="Center" Margin="0,0,8,0"/>
+                                <TextBlock Text="視窗" VerticalAlignment="Center"/>
+                            </StackPanel>
+                        </ComboBoxItem>
+                        <ComboBoxItem x:Name="ModeItemFull" Tag="2">
+                            <StackPanel Orientation="Horizontal">
+                                <TextBlock Text="&#xE9A6;" FontFamily="{StaticResource IconFont}" FontSize="13" VerticalAlignment="Center" Margin="0,0,8,0"/>
+                                <TextBlock Text="全螢幕" VerticalAlignment="Center"/>
+                            </StackPanel>
+                        </ComboBoxItem>
+                        <ComboBoxItem x:Name="ModeItemFreeform" Tag="3">
+                            <StackPanel Orientation="Horizontal">
+                                <TextBlock Text="&#xF408;" FontFamily="{StaticResource IconFont}" FontSize="13" VerticalAlignment="Center" Margin="0,0,8,0"/>
+                                <TextBlock Text="任意形狀" VerticalAlignment="Center"/>
+                            </StackPanel>
+                        </ComboBoxItem>
+                    </ComboBox>
+
+                    <!-- 2B. Screenshot-only: Native "快速標記" (LiveAnnotationModeToggleButton) -->
+                    <StackPanel x:Name="ScreenshotExtraControls" Orientation="Horizontal" VerticalAlignment="Center">
+                        <Border Width="1" Height="20" Background="{StaticResource BorderSubtleBrush}" Margin="8,0,6,0"/>
+                        <ToggleButton x:Name="QuickMarkupToggleBtn" Style="{StaticResource CompactPresetToggle}"
+                                      Height="32" Padding="10,0" Click="QuickMarkupToggleBtn_Click"
+                                      ToolTip="快速標記 (Ctrl+E)：開啟後可於選取區域直接繪製標記、形狀再決定擷取/儲存/僅複製">
+                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                <TextBlock Text="&#xE70F;" FontFamily="{StaticResource IconFont}" FontSize="13.5" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                                <TextBlock Text="快速標記" FontSize="12.5" VerticalAlignment="Center"/>
+                            </StackPanel>
+                        </ToggleButton>
+                    </StackPanel>
+
+                    <!-- 3. Recording-only controls -->
+                    <StackPanel x:Name="RecordingExtraControls" Orientation="Horizontal" VerticalAlignment="Center" Visibility="Collapsed">
+                        <Border Width="1" Height="20" Background="{StaticResource BorderSubtleBrush}" Margin="8,0"/>
+
+                        <Button x:Name="StartRecBtn" Style="{StaticResource WinUIAccentButton}"
+                                IsEnabled="False" Click="StartRecBtn_Click" ToolTip="開始錄製 (Enter)">
+                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                <TextBlock Text="&#xE7C8;" FontFamily="{StaticResource IconFont}" FontSize="12"
+                                           VerticalAlignment="Center" Margin="0,0,7,0"/>
+                                <TextBlock Text="開始" FontSize="13" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                            </StackPanel>
+                        </Button>
+
+                        <Button x:Name="FpsMenuBtn" Style="{StaticResource AppBarIconButton}"
+                                Height="32" Margin="6,0,2,0" Padding="8,0"
+                                Click="FpsMenuBtn_Click" ToolTip="選擇錄製幀率 (FPS)">
+                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                <TextBlock x:Name="FpsBtnLabel" Text="60 fps" FontSize="12.5" FontWeight="SemiBold"
+                                           Foreground="{StaticResource AccentBrush}" VerticalAlignment="Center"/>
+                                <TextBlock Text="&#xE70D;" FontFamily="{StaticResource IconFont}" FontSize="9"
+                                           Foreground="{StaticResource TextSecondaryBrush}" VerticalAlignment="Center" Margin="5,1,0,0"/>
+                            </StackPanel>
+                            <Button.ContextMenu>
+                                <ContextMenu x:Name="FpsContextMenu" Style="{StaticResource WinUIContextMenu}">
+                                    <MenuItem Header="30 FPS (標準)" Style="{StaticResource WinUIMenuItem}" Click="FpsMenuItem_Click" Tag="30"/>
+                                    <MenuItem Header="60 FPS (流暢，建議)" Style="{StaticResource WinUIMenuItem}" Click="FpsMenuItem_Click" Tag="60"/>
+                                    <MenuItem Header="120 FPS (極致流暢)" Style="{StaticResource WinUIMenuItem}" Click="FpsMenuItem_Click" Tag="120"/>
+                                </ContextMenu>
+                            </Button.ContextMenu>
+                        </Button>
+
+                        <ToggleButton x:Name="MicToggle" Style="{StaticResource SubtleIconToggleButton}"
+                                      ToolTip="麥克風音訊" Margin="2,0" Click="AudioToggle_Click">
+                            <TextBlock x:Name="MicIcon" Text="&#xE720;" FontFamily="{StaticResource IconFont}" FontSize="15"/>
+                        </ToggleButton>
+
+                        <ToggleButton x:Name="SysAudioToggle" Style="{StaticResource SubtleIconToggleButton}"
+                                      ToolTip="系統音訊" Margin="2,0" Click="AudioToggle_Click">
+                            <TextBlock x:Name="SysAudioIcon" Text="&#xE767;" FontFamily="{StaticResource IconFont}" FontSize="15"/>
+                        </ToggleButton>
+                    </StackPanel>
+
+                    <Border Width="1" Height="20" Background="{StaticResource BorderSubtleBrush}" Margin="8,0,6,0"/>
+
+                    <!-- 4. Close / CancelButton -->
+                    <Button x:Name="CancelBtn" Style="{StaticResource AppBarIconButton}"
+                            Height="32" MinWidth="32" Padding="0"
+                            ToolTip="關閉 (Esc)" Click="CancelBtn_Click">
+                        <TextBlock Text="&#xE711;" FontFamily="{StaticResource IconFont}" FontSize="12"/>
+                    </Button>
+                </StackPanel>
+            </Border>
+
+            <!-- Native FirstRunHelperText (positioned cleanly on Primary Monitor below toolbar!) -->
+            <TextBlock x:Name="HelperTextBlock"
+                       Text="拖曳以選取區域"
+                       FontFamily="{StaticResource UiFont}" FontSize="18" FontWeight="SemiBold"
+                       Foreground="#E6FFFFFF" IsHitTestVisible="False">
+                <TextBlock.Effect>
+                    <DropShadowEffect BlurRadius="12" ShadowDepth="2" Opacity="0.7" Color="Black"/>
+                </TextBlock.Effect>
+            </TextBlock>
+
+            <!-- ==================== LIVE MARKUP FLOATING TOOLBAR (exact match to Windows 11 Quick Markup!) ==================== -->
+            <StackPanel x:Name="LiveMarkupToolbarRoot" Visibility="Collapsed">
+                <!-- Row 1: Main Live Markup Pill -->
+                <Border x:Name="LiveMarkupMainPill"
+                        Background="{StaticResource AcrylicPillBrush}"
+                        BorderBrush="{StaticResource BorderStrongBrush}" BorderThickness="1"
+                        CornerRadius="8" Padding="8,6">
+                    <Border.Effect>
+                        <DropShadowEffect BlurRadius="24" ShadowDepth="6" Opacity="0.6" Color="Black"/>
+                    </Border.Effect>
+
+                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                        <!-- Native Accent SplitButton [ 擷取 | ▾ ] -->
+                        <Border CornerRadius="4" Background="{StaticResource AccentBrush}" Height="32">
+                            <StackPanel Orientation="Horizontal">
+                                <Button x:Name="LmCaptureBtn" Background="Transparent" BorderThickness="0"
+                                        Foreground="#FF000000" FontWeight="SemiBold" FontSize="13"
+                                        Padding="12,0" Cursor="Hand" Click="LmCaptureBtn_Click"
+                                        ToolTip="擷取並完成 (Ctrl+Enter)">
+                                    <TextBlock Text="擷取" VerticalAlignment="Center"/>
+                                </Button>
+                                <Border Width="1" Background="#33000000" Margin="0,5"/>
+                                <Button x:Name="LmCaptureDropBtn" Background="Transparent" BorderThickness="0"
+                                        Foreground="#FF000000" Width="28" Cursor="Hand"
+                                        Click="LmCaptureDropBtn_Click" ToolTip="更多擷取選項">
+                                    <TextBlock Text="&#xE70D;" FontFamily="{StaticResource IconFont}" FontSize="10"
+                                               HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                    <Button.ContextMenu>
+                                        <ContextMenu x:Name="LmCaptureMenu" Style="{StaticResource WinUIContextMenu}">
+                                            <MenuItem Header="擷取" InputGestureText="Ctrl+Enter" Style="{StaticResource WinUIMenuItem}" Click="LmCaptureBtn_Click">
+                                                <MenuItem.Icon><TextBlock Text="&#xE722;" FontFamily="{StaticResource IconFont}" FontSize="14"/></MenuItem.Icon>
+                                            </MenuItem>
+                                            <MenuItem Header="儲存到" InputGestureText="Ctrl+S" Style="{StaticResource WinUIMenuItem}" Click="LmSaveToBtn_Click">
+                                                <MenuItem.Icon><TextBlock Text="&#xE74E;" FontFamily="{StaticResource IconFont}" FontSize="14"/></MenuItem.Icon>
+                                            </MenuItem>
+                                            <MenuItem Header="僅複製" InputGestureText="Ctrl+C" Style="{StaticResource WinUIMenuItem}" Click="LmCopyOnlyBtn_Click">
+                                                <MenuItem.Icon><TextBlock Text="&#xE8C8;" FontFamily="{StaticResource IconFont}" FontSize="14"/></MenuItem.Icon>
+                                            </MenuItem>
+                                        </ContextMenu>
+                                    </Button.ContextMenu>
+                                </Button>
+                            </StackPanel>
+                        </Border>
+
+                        <Border Width="1" Height="20" Background="{StaticResource BorderSubtleBrush}" Margin="8,0,6,0"/>
+
+                        <!-- Ballpoint Pen -->
+                        <ToggleButton x:Name="LmPenBtn" Style="{StaticResource SubtleIconToggleButton}" IsChecked="True"
+                                      Click="LmToolBtn_Click" Tag="Pen" ToolTip="原子筆">
+                            <Grid>
+                                <TextBlock Text="&#xE76D;" FontFamily="{StaticResource IconFont}" FontSize="15"/>
+                                <Border x:Name="LmPenColorDot" Width="12" Height="2.5" CornerRadius="1" Background="#FFFF3B30"
+                                        VerticalAlignment="Bottom" Margin="0,0,0,-4"/>
+                            </Grid>
+                        </ToggleButton>
+
+                        <!-- Highlighter -->
+                        <ToggleButton x:Name="LmHighlighterBtn" Style="{StaticResource SubtleIconToggleButton}" Margin="2,0"
+                                      Click="LmToolBtn_Click" Tag="Highlighter" ToolTip="螢光筆">
+                            <Grid>
+                                <TextBlock Text="&#xE7E6;" FontFamily="{StaticResource IconFont}" FontSize="15"/>
+                                <Border x:Name="LmHiColorDot" Width="12" Height="2.5" CornerRadius="1" Background="#FFFFD60A"
+                                        VerticalAlignment="Bottom" Margin="0,0,0,-4"/>
+                            </Grid>
+                        </ToggleButton>
+
+                        <!-- Eraser -->
+                        <ToggleButton x:Name="LmEraserBtn" Style="{StaticResource SubtleIconToggleButton}" Margin="2,0"
+                                      Click="LmToolBtn_Click" Tag="Eraser" ToolTip="橡皮擦">
+                            <TextBlock Text="&#xED60;" FontFamily="{StaticResource IconFont}" FontSize="15"/>
+                        </ToggleButton>
+
+                        <!-- Shapes Toggle (opens Shapes sub-bar matching native screenshot!) -->
+                        <ToggleButton x:Name="LmShapesBtn" Style="{StaticResource SubtleIconToggleButton}" Margin="2,0"
+                                      Click="LmToolBtn_Click" Tag="Shapes" ToolTip="形狀 (矩形/橢圓/直線/箭頭)">
+                            <TextBlock Text="&#xF158;" FontFamily="{StaticResource IconFont}" FontSize="15"/>
+                        </ToggleButton>
+
+                        <Border Width="1" Height="20" Background="{StaticResource BorderSubtleBrush}" Margin="6,0"/>
+
+                        <!-- Undo / Redo -->
+                        <Button x:Name="LmUndoBtn" Style="{StaticResource AppBarIconButton}" MinWidth="32" Height="32" Padding="0"
+                                Click="LmUndoBtn_Click" ToolTip="復原 (Ctrl+Z)">
+                            <TextBlock Text="&#xE7A7;" FontFamily="{StaticResource IconFont}" FontSize="14"/>
+                        </Button>
+                        <Button x:Name="LmRedoBtn" Style="{StaticResource AppBarIconButton}" MinWidth="32" Height="32" Padding="0" Margin="2,0"
+                                Click="LmRedoBtn_Click" ToolTip="重做 (Ctrl+Y)">
+                            <TextBlock Text="&#xE7A6;" FontFamily="{StaticResource IconFont}" FontSize="14"/>
+                        </Button>
+
+                        <!-- Delete / Clear -->
+                        <Button x:Name="LmDeleteBtn" Style="{StaticResource AppBarIconButton}" MinWidth="32" Height="32" Padding="0"
+                                Click="LmDeleteBtn_Click" ToolTip="清除標記 / 捨棄選取">
+                            <TextBlock Text="&#xE74D;" FontFamily="{StaticResource IconFont}" FontSize="14"/>
+                        </Button>
+                    </StackPanel>
+                </Border>
+
+                <!-- Row 2A: Pen / Highlighter Color & Stroke Sub-Bar -->
+                <Border x:Name="LmInkSubBar" Visibility="Visible" Margin="0,6,0,0" HorizontalAlignment="Left"
+                        Background="{StaticResource AcrylicPillBrush}" BorderBrush="{StaticResource BorderStrongBrush}"
+                        BorderThickness="1" CornerRadius="8" Padding="8,5">
+                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                        <TextBlock Text="色彩" FontSize="11.5" Foreground="{StaticResource TextSecondaryBrush}" VerticalAlignment="Center" Margin="2,0,8,0"/>
+                        <Button Style="{StaticResource AppBarIconButton}" MinWidth="24" Width="24" Height="24" Padding="0" Click="LmInkColor_Click" Tag="#FFFF3B30"><Ellipse Width="14" Height="14" Fill="#FFFF3B30" Stroke="#88FFFFFF" StrokeThickness="1"/></Button>
+                        <Button Style="{StaticResource AppBarIconButton}" MinWidth="24" Width="24" Height="24" Padding="0" Click="LmInkColor_Click" Tag="#FFFFD60A"><Ellipse Width="14" Height="14" Fill="#FFFFD60A" Stroke="#88FFFFFF" StrokeThickness="1"/></Button>
+                        <Button Style="{StaticResource AppBarIconButton}" MinWidth="24" Width="24" Height="24" Padding="0" Click="LmInkColor_Click" Tag="#FF60CDFF"><Ellipse Width="14" Height="14" Fill="#FF60CDFF" Stroke="#88FFFFFF" StrokeThickness="1"/></Button>
+                        <Button Style="{StaticResource AppBarIconButton}" MinWidth="24" Width="24" Height="24" Padding="0" Click="LmInkColor_Click" Tag="#FF30D158"><Ellipse Width="14" Height="14" Fill="#FF30D158" Stroke="#88FFFFFF" StrokeThickness="1"/></Button>
+                        <Button Style="{StaticResource AppBarIconButton}" MinWidth="24" Width="24" Height="24" Padding="0" Click="LmInkColor_Click" Tag="#FFFFFFFF"><Ellipse Width="14" Height="14" Fill="#FFFFFFFF" Stroke="#88FFFFFF" StrokeThickness="1"/></Button>
+                        <Button Style="{StaticResource AppBarIconButton}" MinWidth="24" Width="24" Height="24" Padding="0" Click="LmInkColor_Click" Tag="#FF111111"><Ellipse Width="14" Height="14" Fill="#FF111111" Stroke="#88FFFFFF" StrokeThickness="1"/></Button>
+
+                        <Border Width="1" Height="16" Background="{StaticResource BorderSubtleBrush}" Margin="8,0"/>
+                        <TextBlock Text="粗細" FontSize="11.5" Foreground="{StaticResource TextSecondaryBrush}" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                        <Slider x:Name="LmStrokeSizeSlider" Width="76" Minimum="2" Maximum="24" Value="4"
+                                VerticalAlignment="Center" ValueChanged="LmStrokeSizeSlider_ValueChanged"/>
+                    </StackPanel>
+                </Border>
+
+                <!-- Row 2B: Shapes Sub-Bar (□ ○ ╲ ↖ | 填滿 ▾ | 外框 ▾ — exact match to uploaded screenshot!) -->
+                <Border x:Name="LmShapesSubBar" Visibility="Collapsed" Margin="0,6,0,0" HorizontalAlignment="Left"
+                        Background="{StaticResource AcrylicPillBrush}" BorderBrush="{StaticResource BorderStrongBrush}"
+                        BorderThickness="1" CornerRadius="8" Padding="8,5">
+                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                        <ToggleButton x:Name="ShapeRectBtn" Style="{StaticResource SubtleIconToggleButton}" IsChecked="True"
+                                      MinWidth="30" Height="28" Padding="0" Click="ShapeKind_Click" Tag="Rect" ToolTip="矩形">
+                            <Rectangle Width="13" Height="10" Stroke="White" StrokeThickness="1.5" RadiusX="1" RadiusY="1"/>
+                        </ToggleButton>
+                        <ToggleButton x:Name="ShapeEllipseBtn" Style="{StaticResource SubtleIconToggleButton}" Margin="2,0"
+                                      MinWidth="30" Height="28" Padding="0" Click="ShapeKind_Click" Tag="Ellipse" ToolTip="橢圓">
+                            <Ellipse Width="13" Height="13" Stroke="White" StrokeThickness="1.5"/>
+                        </ToggleButton>
+                        <ToggleButton x:Name="ShapeLineBtn" Style="{StaticResource SubtleIconToggleButton}" Margin="2,0"
+                                      MinWidth="30" Height="28" Padding="0" Click="ShapeKind_Click" Tag="Line" ToolTip="直線">
+                            <Line X1="0" Y1="0" X2="12" Y2="12" Stroke="White" StrokeThickness="1.5"/>
+                        </ToggleButton>
+                        <ToggleButton x:Name="ShapeArrowBtn" Style="{StaticResource SubtleIconToggleButton}" Margin="2,0"
+                                      MinWidth="30" Height="28" Padding="0" Click="ShapeKind_Click" Tag="Arrow" ToolTip="箭頭">
+                            <TextBlock Text="&#xE72A;" FontFamily="{StaticResource IconFont}" FontSize="13"/>
+                        </ToggleButton>
+
+                        <Border Width="1" Height="18" Background="{StaticResource BorderSubtleBrush}" Margin="6,0"/>
+
+                        <!-- Fill Color Dropdown -->
+                        <Button x:Name="ShapeFillBtn" Style="{StaticResource AppBarIconButton}" Height="28" Padding="7,0"
+                                Click="ShapeFillBtn_Click" ToolTip="形狀填滿色彩">
+                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                <Ellipse x:Name="ShapeFillSwatch" Width="12" Height="12" Fill="Transparent" Stroke="#FFAAAAAA" StrokeThickness="1.5" Margin="0,0,5,0"/>
+                                <TextBlock Text="填滿" FontSize="12" VerticalAlignment="Center"/>
+                                <TextBlock Text="&#xE70D;" FontFamily="{StaticResource IconFont}" FontSize="9" Margin="4,1,0,0" VerticalAlignment="Center"/>
+                            </StackPanel>
+                            <Button.ContextMenu>
+                                <ContextMenu x:Name="ShapeFillMenu" Style="{StaticResource WinUIContextMenu}">
+                                    <MenuItem Header="無填滿" Style="{StaticResource WinUIMenuItem}" Click="ShapeFillColor_Click" Tag="Transparent"/>
+                                    <MenuItem Header="紅色" Style="{StaticResource WinUIMenuItem}" Click="ShapeFillColor_Click" Tag="#66FF3B30"/>
+                                    <MenuItem Header="藍色" Style="{StaticResource WinUIMenuItem}" Click="ShapeFillColor_Click" Tag="#6660CDFF"/>
+                                    <MenuItem Header="黃色" Style="{StaticResource WinUIMenuItem}" Click="ShapeFillColor_Click" Tag="#66FFD60A"/>
+                                    <MenuItem Header="黑色 (遮蔽)" Style="{StaticResource WinUIMenuItem}" Click="ShapeFillColor_Click" Tag="#FF000000"/>
+                                    <MenuItem Header="白色" Style="{StaticResource WinUIMenuItem}" Click="ShapeFillColor_Click" Tag="#FFFFFFFF"/>
+                                </ContextMenu>
+                            </Button.ContextMenu>
+                        </Button>
+
+                        <!-- Outline Color Dropdown -->
+                        <Button x:Name="ShapeStrokeBtn" Style="{StaticResource AppBarIconButton}" Height="28" Padding="7,0" Margin="2,0,0,0"
+                                Click="ShapeStrokeBtn_Click" ToolTip="形狀外框色彩">
+                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                <Ellipse x:Name="ShapeStrokeSwatch" Width="12" Height="12" Fill="#FFFF3B30" Stroke="White" StrokeThickness="1.5" Margin="0,0,5,0"/>
+                                <TextBlock Text="外框" FontSize="12" VerticalAlignment="Center"/>
+                                <TextBlock Text="&#xE70D;" FontFamily="{StaticResource IconFont}" FontSize="9" Margin="4,1,0,0" VerticalAlignment="Center"/>
+                            </StackPanel>
+                            <Button.ContextMenu>
+                                <ContextMenu x:Name="ShapeStrokeMenu" Style="{StaticResource WinUIContextMenu}">
+                                    <MenuItem Header="紅色" Style="{StaticResource WinUIMenuItem}" Click="ShapeStrokeColor_Click" Tag="#FFFF3B30"/>
+                                    <MenuItem Header="藍色" Style="{StaticResource WinUIMenuItem}" Click="ShapeStrokeColor_Click" Tag="#FF60CDFF"/>
+                                    <MenuItem Header="黃色" Style="{StaticResource WinUIMenuItem}" Click="ShapeStrokeColor_Click" Tag="#FFFFD60A"/>
+                                    <MenuItem Header="綠色" Style="{StaticResource WinUIMenuItem}" Click="ShapeStrokeColor_Click" Tag="#FF30D158"/>
+                                    <MenuItem Header="白色" Style="{StaticResource WinUIMenuItem}" Click="ShapeStrokeColor_Click" Tag="#FFFFFFFF"/>
+                                    <MenuItem Header="黑色" Style="{StaticResource WinUIMenuItem}" Click="ShapeStrokeColor_Click" Tag="#FF000000"/>
+                                </ContextMenu>
+                            </Button.ContextMenu>
+                        </Button>
+                    </StackPanel>
+                </Border>
+            </StackPanel>
+        </Canvas>
+
+        <!-- Native Countdown Badge (positioned dead-center inside the selected recording region on ANY monitor!) -->
+        <Canvas x:Name="CountdownCanvas" Visibility="Collapsed" IsHitTestVisible="False">
+            <Border x:Name="CountdownBadge" Width="108" Height="108" CornerRadius="54"
+                    Background="#E8202020" BorderBrush="{StaticResource AccentBrush}" BorderThickness="3">
+                <Border.Effect>
+                    <DropShadowEffect BlurRadius="28" ShadowDepth="4" Opacity="0.7" Color="Black"/>
+                </Border.Effect>
+                <TextBlock x:Name="CountdownText" Text="3" FontSize="52" FontWeight="SemiBold"
+                           Foreground="White" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+            </Border>
+        </Canvas>
+    </Grid>
+</Window>

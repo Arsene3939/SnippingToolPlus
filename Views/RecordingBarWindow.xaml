@@ -1,0 +1,69 @@
+<Window x:Class="SnippingToolPlus.Views.RecordingBarWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        WindowStyle="None"
+        AllowsTransparency="True"
+        Background="Transparent"
+        Topmost="True"
+        ShowInTaskbar="False"
+        SizeToContent="WidthAndHeight"
+        ResizeMode="NoResize">
+
+    <!-- Exact native RecordingOverlayToolbar.xbf (RecordingReady visual state, morphed in-place) -->
+    <Border Margin="10" Background="{StaticResource AcrylicPillBrush}"
+            BorderBrush="{StaticResource BorderStrongBrush}" BorderThickness="1"
+            CornerRadius="8" Padding="8,6" MouseLeftButtonDown="Pill_MouseLeftButtonDown">
+        <Border.Effect>
+            <DropShadowEffect BlurRadius="24" ShadowDepth="6" Opacity="0.55" Color="Black"/>
+        </Border.Effect>
+
+        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+            <!-- 1. PauseResumeButton (PauseSolidGlyph / PlaySolidGlyph) -->
+            <Button x:Name="PauseResumeBtn" Style="{StaticResource AppBarIconButton}"
+                    Height="32" MinWidth="34" Padding="0"
+                    ToolTip="暫停錄製" Click="PauseResumeBtn_Click">
+                <TextBlock x:Name="PauseIcon" Text="&#xE62E;" FontFamily="{StaticResource IconFont}" FontSize="14"/>
+            </Button>
+
+            <!-- 2. StopButton (StopSolidGlyph in red, exact native look) -->
+            <Button x:Name="StopBtn" Style="{StaticResource AppBarIconButton}"
+                    Height="32" MinWidth="34" Padding="0" Margin="2,0"
+                    ToolTip="停止錄製" Click="StopBtn_Click">
+                <Border Width="12" Height="12" CornerRadius="2" Background="{StaticResource RecordRedBrush}"/>
+            </Button>
+
+            <!-- 3. DurationTimerControl (dims to Opacity=0.6 when paused, exact native VisualState) -->
+            <TextBlock x:Name="TimerText" Text="00:00"
+                       FontFamily="{StaticResource UiFont}" FontSize="14" FontWeight="SemiBold"
+                       Foreground="{StaticResource TextPrimaryBrush}"
+                       VerticalAlignment="Center" Margin="8,0,6,0" MinWidth="42"/>
+
+            <TextBlock x:Name="FpsBadgeText" Text="60fps"
+                       FontSize="11" Foreground="{StaticResource AccentBrush}"
+                       VerticalAlignment="Center" Margin="0,0,8,0"/>
+
+            <Border Width="1" Height="20" Background="{StaticResource BorderSubtleBrush}" Margin="2,0,6,0"/>
+
+            <!-- 4. MicrophoneToggleButton -->
+            <ToggleButton x:Name="MicToggle" Style="{StaticResource SubtleIconToggleButton}"
+                          ToolTip="麥克風" Margin="2,0" Click="MicToggle_Click">
+                <TextBlock x:Name="MicIcon" Text="&#xE720;" FontFamily="{StaticResource IconFont}" FontSize="15"/>
+            </ToggleButton>
+
+            <!-- 5. SystemAudioToggleButton -->
+            <ToggleButton x:Name="SysAudioToggle" Style="{StaticResource SubtleIconToggleButton}"
+                          ToolTip="系統音訊" Margin="2,0" Click="SysAudioToggle_Click">
+                <TextBlock x:Name="SysAudioIcon" Text="&#xE767;" FontFamily="{StaticResource IconFont}" FontSize="15"/>
+            </ToggleButton>
+
+            <Border Width="1" Height="20" Background="{StaticResource BorderSubtleBrush}" Margin="6,0,4,0"/>
+
+            <!-- 6. DiscardButton (DeleteGlyph) -->
+            <Button x:Name="DiscardBtn" Style="{StaticResource AppBarIconButton}"
+                    Height="32" MinWidth="34" Padding="0"
+                    ToolTip="捨棄錄製" Click="DiscardBtn_Click">
+                <TextBlock Text="&#xE74D;" FontFamily="{StaticResource IconFont}" FontSize="14"/>
+            </Button>
+        </StackPanel>
+    </Border>
+</Window>

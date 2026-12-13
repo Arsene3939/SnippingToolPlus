@@ -1,0 +1,19 @@
+<Window x:Class="SnippingToolPlus.Views.RecordingBorderWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        WindowStyle="None"
+        AllowsTransparency="True"
+        Background="Transparent"
+        Topmost="True"
+        ShowInTaskbar="False"
+        ShowActivated="False"
+        ResizeMode="NoResize">
+    <Grid>
+        <Rectangle x:Name="BorderRect"
+                   Stroke="#FFFF4D4D"
+                   StrokeThickness="2"
+                   StrokeDashArray="5 3"
+                   Fill="Transparent"
+                   SnapsToDevicePixels="True"/>
+    </Grid>
+</Window>

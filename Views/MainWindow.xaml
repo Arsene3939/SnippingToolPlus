@@ -1,0 +1,932 @@
+<Window x:Class="SnippingToolPlus.Views.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="剪取工具 Plus"
+        Width="1060" Height="700"
+        MinWidth="820" MinHeight="540"
+        WindowStartupLocation="CenterScreen"
+        Background="{StaticResource AppBgBrush}"
+        Foreground="{StaticResource TextPrimaryBrush}"
+        FontFamily="{StaticResource UiFont}"
+        AllowDrop="True"
+        DragOver="Window_DragOver"
+        Drop="Window_Drop"
+        PreviewKeyDown="Window_PreviewKeyDown"
+        Closing="Window_Closing">
+
+    <Grid>
+        <!-- ==================== MAIN CONTENT PAGE (Playback / Initial / Trim) ==================== -->
+        <Grid x:Name="MainContentPage">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="48"/>     <!-- Native PlaybackViewToolbar / TrimCommandBar -->
+                <RowDefinition Height="*"/>      <!-- AppContentBackground (#1C1C1C) -->
+            </Grid.RowDefinitions>
+
+            <!-- ROW 0A: NATIVE PLAYBACK / INITIAL COMMAND BAR (PlaybackView.xbf) -->
+            <Border x:Name="PlaybackCommandBar" Grid.Row="0"
+                    Background="{StaticResource CommandBarBgBrush}"
+                    BorderBrush="{StaticResource BorderSubtleBrush}" BorderThickness="0,0,0,1"
+                    Padding="10,0">
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
+                    </Grid.ColumnDefinitions>
+
+                    <!-- PlaybackViewLeftTools: +新增, [📷|🎥] CaptureModeToggleSwitch, Mode ComboBox, Delay ComboBox, FPS ComboBox, TrimButton -->
+                    <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
+                        <!-- newCaptureButton -->
+                        <Button x:Name="NewCaptureButton" Style="{StaticResource WinUIButton}"
+                                Click="NewRecordBtn_Click" ToolTip="新增擷取 / 錄製 (Ctrl+N)">
+                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                <TextBlock Text="&#xE710;" FontFamily="{StaticResource IconFont}" FontSize="12"
+                                           VerticalAlignment="Center" Margin="0,0,7,0"/>
+                                <TextBlock Text="新增" FontSize="13" VerticalAlignment="Center"/>
+                            </StackPanel>
+                        </Button>
+
+                        <!-- Native CaptureModeToggleSwitch [ 📷 截圖 | 🎥 錄影 ] -->
+                        <Border Background="#FF282828" BorderBrush="{StaticResource BorderSubtleBrush}"
+                                BorderThickness="1" CornerRadius="6" Padding="2" Margin="8,0,6,0">
+                            <StackPanel Orientation="Horizontal">
+                                <Button x:Name="MainCameraBtn" Style="{StaticResource AppBarIconButton}"
+                                        Width="34" Height="28" MinWidth="34" Padding="0"
+                                        Click="MainCameraBtn_Click" ToolTip="截圖模式">
+                                    <Grid Width="34" Height="28">
+                                        <Border x:Name="MainCameraBg" CornerRadius="4" Background="#FF3A3A3A"/>
+                                        <TextBlock Text="&#xE722;" FontFamily="{StaticResource IconFont}" FontSize="13.5"
+                                                   HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                        <Border x:Name="MainCameraInd" Width="13" Height="2.5" CornerRadius="1.2"
+                                                Background="{StaticResource AccentBrush}"
+                                                HorizontalAlignment="Center" VerticalAlignment="Bottom" Margin="0,0,0,2"/>
+                                    </Grid>
+                                </Button>
+                                <Button x:Name="MainVideoBtn" Style="{StaticResource AppBarIconButton}"
+                                        Width="34" Height="28" MinWidth="34" Padding="0"
+                                        Click="MainVideoBtn_Click" ToolTip="螢幕錄製模式 (60/120 FPS)">
+                                    <Grid Width="34" Height="28">
+                                        <Border x:Name="MainVideoBg" CornerRadius="4" Background="#FF3A3A3A" Visibility="Collapsed"/>
+                                        <TextBlock Text="&#xE714;" FontFamily="{StaticResource IconFont}" FontSize="13.5"
+                                                   HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                        <Border x:Name="MainVideoInd" Width="13" Height="2.5" CornerRadius="1.2"
+                                                Background="{StaticResource AccentBrush}" Visibility="Collapsed"
+                                                HorizontalAlignment="Center" VerticalAlignment="Bottom" Margin="0,0,0,2"/>
+                                    </Grid>
+                                </Button>
+                            </StackPanel>
+                        </Border>
+
+                        <!-- SnippingModeComboBox (Rectangle / Window / Fullscreen / Freeform) -->
+                        <ComboBox x:Name="SnippingModeComboBox" Style="{StaticResource WinUIComboBox}"
+                                  Width="122" Margin="0,0,6,0" ToolTip="剪取區域模式"
+                                  SelectionChanged="SnippingModeComboBox_SelectionChanged">
+                            <ComboBoxItem Tag="0">
+                                <StackPanel Orientation="Horizontal">
+                                    <TextBlock Text="&#xF407;" FontFamily="{StaticResource IconFont}" FontSize="13" VerticalAlignment="Center" Margin="0,0,8,0"/>
+                                    <TextBlock Text="矩形" VerticalAlignment="Center"/>
+                                </StackPanel>
+                            </ComboBoxItem>
+                            <ComboBoxItem Tag="1">
+                                <StackPanel Orientation="Horizontal">
+                                    <TextBlock Text="&#xE737;" FontFamily="{StaticResource IconFont}" FontSize="13" VerticalAlignment="Center" Margin="0,0,8,0"/>
+                                    <TextBlock Text="視窗" VerticalAlignment="Center"/>
+                                </StackPanel>
+                            </ComboBoxItem>
+                            <ComboBoxItem Tag="2">
+                                <StackPanel Orientation="Horizontal">
+                                    <TextBlock Text="&#xE9A6;" FontFamily="{StaticResource IconFont}" FontSize="13" VerticalAlignment="Center" Margin="0,0,8,0"/>
+                                    <TextBlock Text="全螢幕" VerticalAlignment="Center"/>
+                                </StackPanel>
+                            </ComboBoxItem>
+                            <ComboBoxItem x:Name="MainModeFreeformItem" Tag="3">
+                                <StackPanel Orientation="Horizontal">
+                                    <TextBlock Text="&#xF408;" FontFamily="{StaticResource IconFont}" FontSize="13" VerticalAlignment="Center" Margin="0,0,8,0"/>
+                                    <TextBlock Text="任意形狀" VerticalAlignment="Center"/>
+                                </StackPanel>
+                            </ComboBoxItem>
+                        </ComboBox>
+
+                        <!-- SnipDelayComboBox (0 / 3 / 5 / 10 seconds, exact native options) -->
+                        <ComboBox x:Name="SnipDelayComboBox" Style="{StaticResource WinUIComboBox}"
+                                  Width="104" Margin="0,0,6,0" ToolTip="延遲秒數"
+                                  SelectionChanged="SnipDelayComboBox_SelectionChanged">
+                            <ComboBoxItem Tag="0">
+                                <StackPanel Orientation="Horizontal">
+                                    <TextBlock Text="&#xE917;" FontFamily="{StaticResource IconFont}" FontSize="13" VerticalAlignment="Center" Margin="0,0,7,0"/>
+                                    <TextBlock Text="無延遲" VerticalAlignment="Center"/>
+                                </StackPanel>
+                            </ComboBoxItem>
+                            <ComboBoxItem Tag="3">
+                                <StackPanel Orientation="Horizontal">
+                                    <TextBlock Text="&#xE917;" FontFamily="{StaticResource IconFont}" FontSize="13" VerticalAlignment="Center" Margin="0,0,7,0"/>
+                                    <TextBlock Text="3 秒" VerticalAlignment="Center"/>
+                                </StackPanel>
+                            </ComboBoxItem>
+                            <ComboBoxItem Tag="5">
+                                <StackPanel Orientation="Horizontal">
+                                    <TextBlock Text="&#xE917;" FontFamily="{StaticResource IconFont}" FontSize="13" VerticalAlignment="Center" Margin="0,0,7,0"/>
+                                    <TextBlock Text="5 秒" VerticalAlignment="Center"/>
+                                </StackPanel>
+                            </ComboBoxItem>
+                            <ComboBoxItem Tag="10">
+                                <StackPanel Orientation="Horizontal">
+                                    <TextBlock Text="&#xE917;" FontFamily="{StaticResource IconFont}" FontSize="13" VerticalAlignment="Center" Margin="0,0,7,0"/>
+                                    <TextBlock Text="10 秒" VerticalAlignment="Center"/>
+                                </StackPanel>
+                            </ComboBoxItem>
+                        </ComboBox>
+
+                        <!-- Native-styled FPS ComboBox (shown in Recording mode) -->
+                        <ComboBox x:Name="FpsComboBox" Style="{StaticResource WinUIComboBox}"
+                                  Width="98" ToolTip="錄製幀率 (FPS)"
+                                  SelectionChanged="FpsComboBox_SelectionChanged">
+                            <ComboBoxItem Tag="30" Content="30 FPS"/>
+                            <ComboBoxItem Tag="60" Content="60 FPS"/>
+                            <ComboBoxItem Tag="120" Content="120 FPS"/>
+                        </ComboBox>
+
+                        <!-- TrimButton (in PlaybackViewLeftTools, exact PlaybackView.xbf placement) -->
+                        <Border x:Name="TrimBtnDivider" Visibility="Collapsed" Width="1" Height="20"
+                                Background="{StaticResource BorderSubtleBrush}" Margin="10,0"/>
+                        <Button x:Name="TrimButton" Visibility="Collapsed" Style="{StaticResource AppBarIconButton}"
+                                Click="EnterTrimModeBtn_Click" ToolTip="剪輯影片、調整倍速與檔案大小上限 (T)">
+                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                <TextBlock Text="&#xE8C6;" FontFamily="{StaticResource IconFont}" FontSize="14" VerticalAlignment="Center" Margin="0,0,7,0"/>
+                                <TextBlock Text="剪輯" FontSize="13" VerticalAlignment="Center"/>
+                            </StackPanel>
+                        </Button>
+                    </StackPanel>
+
+                    <!-- MiddleToolsPanel: Native Snipping Tool Screenshot Annotation Tools (Pen, Highlighter, Eraser, Colors, Undo/Redo) -->
+                    <StackPanel x:Name="AnnotationToolbar" Grid.Column="1" Visibility="Collapsed"
+                                Orientation="Horizontal" HorizontalAlignment="Center" VerticalAlignment="Center">
+                        <ToggleButton x:Name="PenToolBtn" Style="{StaticResource SubtleIconToggleButton}" IsChecked="True"
+                                      Click="InkToolBtn_Click" Tag="Pen" ToolTip="原子筆">
+                            <TextBlock Text="&#xE76D;" FontFamily="{StaticResource IconFont}" FontSize="15"/>
+                        </ToggleButton>
+                        <ToggleButton x:Name="HighlighterToolBtn" Style="{StaticResource SubtleIconToggleButton}" Margin="2,0"
+                                      Click="InkToolBtn_Click" Tag="Highlighter" ToolTip="螢光筆">
+                            <TextBlock Text="&#xE7E6;" FontFamily="{StaticResource IconFont}" FontSize="15"/>
+                        </ToggleButton>
+                        <ToggleButton x:Name="EraserToolBtn" Style="{StaticResource SubtleIconToggleButton}" Margin="2,0"
+                                      Click="InkToolBtn_Click" Tag="Eraser" ToolTip="筆劃橡皮擦">
+                            <TextBlock Text="&#xED60;" FontFamily="{StaticResource IconFont}" FontSize="15"/>
+                        </ToggleButton>
+
+                        <Border Width="1" Height="18" Background="{StaticResource BorderSubtleBrush}" Margin="6,0"/>
+
+                        <!-- Color Swatches -->
+                        <Button Style="{StaticResource AppBarIconButton}" MinWidth="24" Width="24" Height="24" Padding="0" Click="InkColor_Click" Tag="#FFFF3B30" ToolTip="紅色">
+                            <Ellipse Width="14" Height="14" Fill="#FFFF3B30" Stroke="#66FFFFFF" StrokeThickness="1"/>
+                        </Button>
+                        <Button Style="{StaticResource AppBarIconButton}" MinWidth="24" Width="24" Height="24" Padding="0" Click="InkColor_Click" Tag="#FF60CDFF" ToolTip="藍色">
+                            <Ellipse Width="14" Height="14" Fill="#FF60CDFF" Stroke="#66FFFFFF" StrokeThickness="1"/>
+                        </Button>
+                        <Button Style="{StaticResource AppBarIconButton}" MinWidth="24" Width="24" Height="24" Padding="0" Click="InkColor_Click" Tag="#FFFFD60A" ToolTip="黃色">
+                            <Ellipse Width="14" Height="14" Fill="#FFFFD60A" Stroke="#66FFFFFF" StrokeThickness="1"/>
+                        </Button>
+                        <Button Style="{StaticResource AppBarIconButton}" MinWidth="24" Width="24" Height="24" Padding="0" Click="InkColor_Click" Tag="#FF30D158" ToolTip="綠色">
+                            <Ellipse Width="14" Height="14" Fill="#FF30D158" Stroke="#66FFFFFF" StrokeThickness="1"/>
+                        </Button>
+                        <Button Style="{StaticResource AppBarIconButton}" MinWidth="24" Width="24" Height="24" Padding="0" Click="InkColor_Click" Tag="#FFFFFFFF" ToolTip="白色">
+                            <Ellipse Width="14" Height="14" Fill="#FFFFFFFF" Stroke="#66FFFFFF" StrokeThickness="1"/>
+                        </Button>
+
+                        <Border Width="1" Height="18" Background="{StaticResource BorderSubtleBrush}" Margin="6,0"/>
+
+                        <Button Style="{StaticResource AppBarIconButton}" MinWidth="30" Padding="0" Click="UndoInkBtn_Click" ToolTip="復原 (Ctrl+Z)">
+                            <TextBlock Text="&#xE7A7;" FontFamily="{StaticResource IconFont}" FontSize="14"/>
+                        </Button>
+                        <Button Style="{StaticResource AppBarIconButton}" MinWidth="30" Padding="0" Click="ClearInkBtn_Click" ToolTip="清除所有筆跡">
+                            <TextBlock Text="&#xE74D;" FontFamily="{StaticResource IconFont}" FontSize="14"/>
+                        </Button>
+                    </StackPanel>
+
+                    <!-- PlaybackViewRightTools: icon-only Save, Copy, "..." More menu -->
+                    <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
+                        <Button x:Name="SaveButton" Visibility="Collapsed" Style="{StaticResource AppBarIconButton}"
+                                Click="SaveAsBtn_Click" ToolTip="另存新檔 (Ctrl+S)">
+                            <TextBlock Text="&#xE74E;" FontFamily="{StaticResource IconFont}" FontSize="15"/>
+                        </Button>
+
+                        <Button x:Name="CopyButton" Visibility="Collapsed" Style="{StaticResource AppBarIconButton}"
+                                Margin="2,0" Click="CopyBtn_Click" ToolTip="複製 (Ctrl+C)">
+                            <TextBlock Text="&#xE8C8;" FontFamily="{StaticResource IconFont}" FontSize="15"/>
+                        </Button>
+
+                        <Button x:Name="MoreMenuButton" Style="{StaticResource AppBarIconButton}"
+                                Margin="2,0,0,0" Click="MoreMenuButton_Click" ToolTip="查看更多">
+                            <TextBlock Text="&#xE712;" FontFamily="{StaticResource IconFont}" FontSize="15"/>
+                            <Button.ContextMenu>
+                                <ContextMenu x:Name="MoreContextMenu" Style="{StaticResource WinUIContextMenu}">
+                                    <MenuItem Header="開啟檔案" InputGestureText="Ctrl+O" Style="{StaticResource WinUIMenuItem}" Click="OpenFileBtn_Click">
+                                        <MenuItem.Icon>
+                                            <TextBlock Text="&#xE8E5;" FontFamily="{StaticResource IconFont}" FontSize="14"/>
+                                        </MenuItem.Icon>
+                                    </MenuItem>
+                                    <MenuItem Header="開啟螢幕錄製資料夾" Style="{StaticResource WinUIMenuItem}" Click="OpenRecordingsFolder_Click">
+                                        <MenuItem.Icon>
+                                            <TextBlock Text="&#xE8B7;" FontFamily="{StaticResource IconFont}" FontSize="14"/>
+                                        </MenuItem.Icon>
+                                    </MenuItem>
+                                    <MenuItem x:Name="MenuShowCurrentFile" Header="在檔案總管中顯示目前檔案" IsEnabled="False" Style="{StaticResource WinUIMenuItem}" Click="OpenFolderBtn_Click">
+                                        <MenuItem.Icon>
+                                            <TextBlock Text="&#xE8DA;" FontFamily="{StaticResource IconFont}" FontSize="14"/>
+                                        </MenuItem.Icon>
+                                    </MenuItem>
+                                    <Separator Margin="8,4" Background="{StaticResource BorderSubtleBrush}"/>
+                                    <MenuItem Header="設定" Style="{StaticResource WinUIMenuItem}" Click="OpenSettingsMenuItem_Click">
+                                        <MenuItem.Icon>
+                                            <TextBlock Text="&#xE713;" FontFamily="{StaticResource IconFont}" FontSize="14"/>
+                                        </MenuItem.Icon>
+                                    </MenuItem>
+                                    <MenuItem Header="結束剪取工具 Plus" Style="{StaticResource WinUIMenuItem}" Click="ExitAppMenuItem_Click">
+                                        <MenuItem.Icon>
+                                            <TextBlock Text="&#xE7E8;" FontFamily="{StaticResource IconFont}" FontSize="14"/>
+                                        </MenuItem.Icon>
+                                    </MenuItem>
+                                </ContextMenu>
+                            </Button.ContextMenu>
+                        </Button>
+                    </StackPanel>
+                </Grid>
+            </Border>
+
+            <!-- ROW 0B: NATIVE TRIM COMMAND BAR (PlaybackView.xbf TrimCommandBar: replaces top bar during Trim!) -->
+            <Border x:Name="TrimCommandBar" Grid.Row="0" Visibility="Collapsed"
+                    Background="{StaticResource CommandBarBgBrush}"
+                    BorderBrush="{StaticResource BorderSubtleBrush}" BorderThickness="0,0,0,1"
+                    Padding="14,0">
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
+                    </Grid.ColumnDefinitions>
+
+                    <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
+                        <TextBlock Text="&#xE8C6;" FontFamily="{StaticResource IconFont}" FontSize="15"
+                                   Foreground="{StaticResource AccentBrush}" VerticalAlignment="Center" Margin="0,0,9,0"/>
+                        <TextBlock Text="剪輯影片" FontSize="14" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                        <TextBlock x:Name="TrimBarSummaryText" Text="" FontSize="12.5"
+                                   Foreground="{StaticResource TextSecondaryBrush}" VerticalAlignment="Center" Margin="12,0,0,0"/>
+                    </StackPanel>
+
+                    <!-- TrimCommandBar Right: Export Save As + ConfirmTrimButton (✓) + CancelTrimButton (✕) -->
+                    <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
+                        <Button x:Name="TrimExportSaveAsBtn" Style="{StaticResource AppBarIconButton}"
+                                Margin="0,0,6,0" Click="ExportSaveAsBtn_Click" ToolTip="直接依剪輯/倍速/容量上限另存新檔">
+                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                <TextBlock Text="&#xE74E;" FontFamily="{StaticResource IconFont}" FontSize="14" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                                <TextBlock Text="匯出另存" FontSize="12.5" VerticalAlignment="Center"/>
+                            </StackPanel>
+                        </Button>
+
+                        <Button x:Name="ConfirmTrimButton" Style="{StaticResource WinUIAccentButton}"
+                                Margin="0,0,6,0" Padding="12,0" Click="ApplyExportBtn_Click"
+                                ToolTip="套用剪輯變更並更新預覽">
+                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                <TextBlock Text="&#xE73E;" FontFamily="{StaticResource IconFont}" FontSize="13" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                                <TextBlock Text="套用" FontSize="13" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                            </StackPanel>
+                        </Button>
+
+                        <Button x:Name="CancelTrimButton" Style="{StaticResource AppBarIconButton}"
+                                Click="CancelTrimBtn_Click" ToolTip="取消剪輯 (Esc)">
+                            <TextBlock Text="&#xE711;" FontFamily="{StaticResource IconFont}" FontSize="13"/>
+                        </Button>
+                    </StackPanel>
+                </Grid>
+            </Border>
+
+            <!-- ==================== ROW 1: CONTENT STAGE (#1C1C1C) ==================== -->
+            <Grid Grid.Row="1" Background="{StaticResource AppContentBgBrush}">
+
+                <!-- STATE 1: NATIVE INITIAL EMPTY LANDING VIEW (MainPage.xbf LandingPageTipStyle) -->
+                <StackPanel x:Name="InitialViewPanel" HorizontalAlignment="Center" VerticalAlignment="Center" Margin="32">
+                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" VerticalAlignment="Center" Margin="0,0,0,12">
+                        <TextBlock Text="按" FontSize="15" Foreground="{StaticResource TextPrimaryBrush}" VerticalAlignment="Center" Margin="0,0,4,0"/>
+                        <Border Style="{StaticResource KeycapBadge}">
+                            <TextBlock x:Name="TipKey1" Text="Alt" FontSize="12.5" FontWeight="SemiBold"/>
+                        </Border>
+                        <TextBlock Text="+" FontSize="14" Foreground="{StaticResource TextSecondaryBrush}" VerticalAlignment="Center" Margin="2,0"/>
+                        <Border Style="{StaticResource KeycapBadge}">
+                            <TextBlock x:Name="TipKey2" Text="Shift" FontSize="12.5" FontWeight="SemiBold"/>
+                        </Border>
+                        <TextBlock Text="+" FontSize="14" Foreground="{StaticResource TextSecondaryBrush}" VerticalAlignment="Center" Margin="2,0"/>
+                        <Border Style="{StaticResource KeycapBadge}">
+                            <TextBlock x:Name="TipKey3" Text="S" FontSize="12.5" FontWeight="SemiBold"/>
+                        </Border>
+                        <TextBlock x:Name="LandingTipSuffix" Text="以開始錄製 60fps 螢幕畫面" FontSize="15"
+                                   Foreground="{StaticResource TextPrimaryBrush}" VerticalAlignment="Center" Margin="5,0,0,0"/>
+                    </StackPanel>
+                    <TextBlock Text="或按一下左上角的「+ 新增」，也可以將 MP4 影片直接拖放至此視窗進行逐幀剪輯"
+                               FontSize="13" Foreground="{StaticResource TextSecondaryBrush}"
+                               HorizontalAlignment="Center" TextAlignment="Center"/>
+                </StackPanel>
+
+                <!-- STATE 1B: SCREENSHOT ANNOTATION STAGE (MainPage.xbf AnnotationViewState) -->
+                <Grid x:Name="ScreenshotStageGrid" Visibility="Collapsed" Margin="20">
+                    <Viewbox Stretch="Uniform" StretchDirection="DownOnly">
+                        <Grid x:Name="ScreenshotCompositeGrid">
+                            <Image x:Name="ScreenshotImage" Stretch="None" RenderOptions.BitmapScalingMode="HighQuality"/>
+                            <InkCanvas x:Name="ScreenshotInkCanvas" Background="Transparent"
+                                       Width="{Binding ElementName=ScreenshotImage, Path=ActualWidth}"
+                                       Height="{Binding ElementName=ScreenshotImage, Path=ActualHeight}"/>
+                        </Grid>
+                    </Viewbox>
+
+                    <Border HorizontalAlignment="Right" VerticalAlignment="Top"
+                            Background="#A81E1E1E" BorderBrush="{StaticResource BorderSubtleBrush}"
+                            BorderThickness="1" CornerRadius="4" Padding="8,3" IsHitTestVisible="False">
+                        <TextBlock x:Name="ScreenshotInfoHudText" Text="" FontFamily="{StaticResource MonoFont}"
+                                   FontSize="11" Foreground="{StaticResource TextSecondaryBrush}"/>
+                    </Border>
+                </Grid>
+
+                <!-- STATE 2 & 3: VIDEO PLAYBACK & FLOATING TRIM STAGE -->
+                <Grid x:Name="VideoStageGrid" Visibility="Collapsed">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="*"/>
+                        <RowDefinition Height="Auto"/>
+                    </Grid.RowDefinitions>
+
+                    <!-- Video Viewport -->
+                    <Grid Grid.Row="0" Margin="18,14,18,6">
+                        <MediaElement x:Name="VideoPlayer"
+                                      LoadedBehavior="Manual"
+                                      UnloadedBehavior="Manual"
+                                      ScrubbingEnabled="True"
+                                      Stretch="Uniform"
+                                      MediaOpened="VideoPlayer_MediaOpened"
+                                      MediaEnded="VideoPlayer_MediaEnded"/>
+
+                        <!-- Pixel-exact paused/stepping frame preview -->
+                        <Image x:Name="FramePreviewImage"
+                               Stretch="Uniform"
+                               Visibility="Collapsed"
+                               RenderOptions.BitmapScalingMode="HighQuality"/>
+
+                        <!-- Subtle top-right technical badge -->
+                        <Border HorizontalAlignment="Right" VerticalAlignment="Top"
+                                Background="#A81E1E1E" BorderBrush="{StaticResource BorderSubtleBrush}"
+                                BorderThickness="1" CornerRadius="4" Padding="8,3" IsHitTestVisible="False">
+                            <TextBlock x:Name="VideoInfoHudText" Text="" FontFamily="{StaticResource MonoFont}"
+                                       FontSize="11" Foreground="{StaticResource TextSecondaryBrush}"/>
+                        </Border>
+
+                        <!-- Native InfoBar / Toast Banner (Copied / Saved / Applied) -->
+                        <Border x:Name="VideoPlaceholderToast" Visibility="Collapsed"/>
+                    </Grid>
+
+                    <!-- FLOATING ACRYLIC PLAYBACK / TRIM CONTROL BAR (Exact TrimView.xbf layout!) -->
+                    <StackPanel Grid.Row="1" HorizontalAlignment="Center" Width="780" MaxWidth="920" Margin="16,2,16,14">
+
+                        <!-- TrimPlaybackControl_TrimmedDuration_Box (centered above pill, exact TrimView.xbf) -->
+                        <Grid Margin="4,0,4,6">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="*"/>
+                            </Grid.ColumnDefinitions>
+
+                            <!-- Trim-only Left Handle Fine Controls -->
+                            <StackPanel x:Name="LeftNudgePanel" Grid.Column="0" Visibility="Collapsed"
+                                        Orientation="Horizontal" HorizontalAlignment="Left" VerticalAlignment="Center">
+                                <Button Style="{StaticResource AppBarIconButton}" Height="24" MinWidth="24" Padding="6,0"
+                                        Click="SetInAtPlayhead_Click" ToolTip="設目前幀為起點 ([)">
+                                    <TextBlock Text="[ 設起點" FontSize="11.5" Foreground="{StaticResource AccentBrush}"/>
+                                </Button>
+                                <Button Style="{StaticResource AppBarIconButton}" Height="24" MinWidth="26" Padding="5,0"
+                                        Click="NudgeInMinus1_Click" ToolTip="起點 -1 幀">
+                                    <TextBlock Text="-1F" FontFamily="{StaticResource MonoFont}" FontSize="11" Foreground="{StaticResource TextSecondaryBrush}"/>
+                                </Button>
+                                <Button Style="{StaticResource AppBarIconButton}" Height="24" MinWidth="26" Padding="5,0"
+                                        Click="NudgeInPlus1_Click" ToolTip="起點 +1 幀">
+                                    <TextBlock Text="+1F" FontFamily="{StaticResource MonoFont}" FontSize="11" Foreground="{StaticResource TextSecondaryBrush}"/>
+                                </Button>
+                            </StackPanel>
+
+                            <!-- Center: Native TrimPlayTimeText / TrimDurationText + Frame counter -->
+                            <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center" HorizontalAlignment="Center">
+                                <TextBlock x:Name="CurrentTimeText" Text="00:00.000" FontFamily="{StaticResource MonoFont}"
+                                           FontSize="12.5" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}"/>
+                                <TextBlock Text=" / " FontFamily="{StaticResource MonoFont}" FontSize="12.5" Foreground="{StaticResource TextSecondaryBrush}"/>
+                                <TextBlock x:Name="TotalTimeText" Text="00:00.000" FontFamily="{StaticResource MonoFont}"
+                                           FontSize="12.5" Foreground="{StaticResource TextSecondaryBrush}"/>
+                                <TextBlock x:Name="FrameCounterText" Text="  ·  F0 / 0" FontFamily="{StaticResource MonoFont}"
+                                           FontSize="11.5" Foreground="{StaticResource AccentBrush}" VerticalAlignment="Center"/>
+                            </StackPanel>
+
+                            <!-- Trim-only Right Handle Fine Controls -->
+                            <StackPanel x:Name="RightNudgePanel" Grid.Column="2" Visibility="Collapsed"
+                                        Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
+                                <Button Style="{StaticResource AppBarIconButton}" Height="24" MinWidth="26" Padding="5,0"
+                                        Click="NudgeOutMinus1_Click" ToolTip="終點 -1 幀">
+                                    <TextBlock Text="-1F" FontFamily="{StaticResource MonoFont}" FontSize="11" Foreground="{StaticResource TextSecondaryBrush}"/>
+                                </Button>
+                                <Button Style="{StaticResource AppBarIconButton}" Height="24" MinWidth="26" Padding="5,0"
+                                        Click="NudgeOutPlus1_Click" ToolTip="終點 +1 幀">
+                                    <TextBlock Text="+1F" FontFamily="{StaticResource MonoFont}" FontSize="11" Foreground="{StaticResource TextSecondaryBrush}"/>
+                                </Button>
+                                <Button Style="{StaticResource AppBarIconButton}" Height="24" MinWidth="24" Padding="6,0"
+                                        Click="SetOutAtPlayhead_Click" ToolTip="設目前幀為終點 (])">
+                                    <TextBlock Text="設終點 ]" FontSize="11.5" Foreground="{StaticResource AccentBrush}"/>
+                                </Button>
+                            </StackPanel>
+                        </Grid>
+
+                        <!-- Floating Acrylic TrimPlaybackControlBar (CornerRadius=8, exact TrimView.xbf pill) -->
+                        <Border Background="{StaticResource AcrylicPillBrush}"
+                                BorderBrush="{StaticResource BorderStrongBrush}" BorderThickness="1"
+                                CornerRadius="8" Padding="8,6">
+                            <Border.Effect>
+                                <DropShadowEffect BlurRadius="20" ShadowDepth="4" Opacity="0.45" Color="Black"/>
+                            </Border.Effect>
+
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto"/>   <!-- Play/Pause + Frame Step -->
+                                    <ColumnDefinition Width="*"/>      <!-- SliderContainer (Scrub + Trim handles) -->
+                                    <ColumnDefinition Width="Auto"/>   <!-- VolumeButton + VolumeFlyout -->
+                                </Grid.ColumnDefinitions>
+
+                                <!-- Transport + Native-styled Frame Stepping -->
+                                <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,10,0">
+                                    <Button x:Name="PlayPauseBtn" Style="{StaticResource AppBarIconButton}"
+                                            Width="34" Height="34" Padding="0" Click="PlayPauseBtn_Click" ToolTip="播放 / 暫停 (Space)">
+                                        <TextBlock x:Name="PlayPauseIcon" Text="&#xE768;" FontFamily="{StaticResource IconFont}" FontSize="14"/>
+                                    </Button>
+
+                                    <Button Style="{StaticResource AppBarIconButton}"
+                                            Width="30" Height="34" Padding="0" Click="StepBack1Btn_Click" ToolTip="上一幀 (, 或 ←，按住 Shift 跳 10 幀)">
+                                        <TextBlock Text="&#xE892;" FontFamily="{StaticResource IconFont}" FontSize="12"/>
+                                    </Button>
+
+                                    <Button Style="{StaticResource AppBarIconButton}"
+                                            Width="30" Height="34" Padding="0" Click="StepForward1Btn_Click" ToolTip="下一幀 (. 或 →，按住 Shift 跳 10 幀)">
+                                        <TextBlock Text="&#xE893;" FontFamily="{StaticResource IconFont}" FontSize="12"/>
+                                    </Button>
+                                </StackPanel>
+
+                                <!-- SliderContainer: Slim Native Track (Playback) / Rounded Trim Track (Trim Mode) -->
+                                <Grid x:Name="TimelineContainer" Grid.Column="1" Height="34" Background="Transparent"
+                                      Cursor="Hand"
+                                      SizeChanged="TimelineContainer_SizeChanged"
+                                      MouseLeftButtonDown="TimelineContainer_MouseLeftButtonDown"
+                                      MouseMove="TimelineContainer_MouseMove"
+                                      MouseLeftButtonUp="TimelineContainer_MouseLeftButtonUp">
+
+                                    <!-- Playback Mode slim track (4px) -->
+                                    <Border x:Name="SlimTrackBg" Height="4" CornerRadius="2"
+                                            Background="#38FFFFFF" VerticalAlignment="Center" IsHitTestVisible="False"/>
+
+                                    <!-- Trim Mode rounded filmstrip container (28px, sleek & compact) -->
+                                    <Border x:Name="TrimTrackBg" Visibility="Collapsed" Height="28" CornerRadius="4"
+                                            Background="#FF181818" BorderBrush="#28FFFFFF" BorderThickness="1"
+                                            VerticalAlignment="Center" ClipToBounds="True" IsHitTestVisible="False">
+                                        <UniformGrid x:Name="FilmstripGrid" Rows="1" Opacity="0.82"/>
+                                    </Border>
+
+                                    <Canvas x:Name="TimelineCanvas" Height="34" VerticalAlignment="Center">
+                                        <!-- Playback Mode Accent progress bar -->
+                                        <Rectangle x:Name="SlimProgressFill" Height="4" RadiusX="2" RadiusY="2"
+                                                   Fill="{StaticResource AccentBrush}" Canvas.Top="15" IsHitTestVisible="False"/>
+
+                                        <!-- Trim Mode outside dim masks -->
+                                        <Rectangle x:Name="LeftDimMask" Visibility="Collapsed" Fill="#C0000000" Height="28" Canvas.Top="3" IsHitTestVisible="False"/>
+                                        <Rectangle x:Name="RightDimMask" Visibility="Collapsed" Fill="#C0000000" Height="28" Canvas.Top="3" IsHitTestVisible="False"/>
+
+                                        <!-- Trim Mode accent top/bottom rails (ScrubTrimTrackSegmentBrush) -->
+                                        <Rectangle x:Name="TrimTopRail" Visibility="Collapsed" Fill="{StaticResource AccentBrush}" Height="2.5" Canvas.Top="3" IsHitTestVisible="False"/>
+                                        <Rectangle x:Name="TrimBottomRail" Visibility="Collapsed" Fill="{StaticResource AccentBrush}" Height="2.5" Canvas.Top="28.5" IsHitTestVisible="False"/>
+
+                                        <!-- ScrubHead (white needle in Trim Mode / circular thumb in Playback Mode) -->
+                                        <Rectangle x:Name="PlayheadLine" Visibility="Collapsed" Width="2" Height="32" RadiusX="1" RadiusY="1"
+                                                   Fill="White" Canvas.Top="1" IsHitTestVisible="False"/>
+                                        <Ellipse x:Name="PlayheadThumb" Width="14" Height="14" Fill="{StaticResource AccentBrush}"
+                                                 Stroke="White" StrokeThickness="2" Canvas.Top="10" IsHitTestVisible="False"/>
+
+                                        <!-- LeftTrimSlider & RightTrimSlider Handles (TrimHeadCornerRadius) -->
+                                        <Border x:Name="LeftHandle" Visibility="Collapsed" Width="11" Height="30" Canvas.Top="2"
+                                                Background="{StaticResource AccentBrush}" CornerRadius="4,0,0,4" Cursor="SizeWE" ToolTip="拖曳調整起點">
+                                            <Rectangle Width="2" Height="12" Fill="#FF101010" RadiusX="1" RadiusY="1" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                        </Border>
+                                        <Border x:Name="RightHandle" Visibility="Collapsed" Width="11" Height="30" Canvas.Top="2"
+                                                Background="{StaticResource AccentBrush}" CornerRadius="0,4,4,0" Cursor="SizeWE" ToolTip="拖曳調整終點">
+                                            <Rectangle Width="2" Height="12" Fill="#FF101010" RadiusX="1" RadiusY="1" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                        </Border>
+                                    </Canvas>
+                                </Grid>
+
+                                <!-- VolumeButton with native VolumeFlyout Popup (exact TrimView.xbf!) -->
+                                <Grid Grid.Column="2" Margin="10,0,0,0" VerticalAlignment="Center">
+                                    <Button x:Name="VolumeButton" Style="{StaticResource AppBarIconButton}"
+                                            Width="34" Height="34" Padding="0" Click="VolumeButton_Click" ToolTip="音量">
+                                        <TextBlock x:Name="VolumeIcon" Text="&#xE767;" FontFamily="{StaticResource IconFont}" FontSize="15"/>
+                                    </Button>
+
+                                    <Popup x:Name="VolumeFlyout" PlacementTarget="{Binding ElementName=VolumeButton}"
+                                           Placement="Top" VerticalOffset="-8" HorizontalOffset="-60"
+                                           StaysOpen="False" AllowsTransparency="True" PopupAnimation="Fade">
+                                        <Border Background="{StaticResource AcrylicPillBrush}"
+                                                BorderBrush="{StaticResource BorderStrongBrush}" BorderThickness="1"
+                                                CornerRadius="8" Padding="10,8">
+                                            <Border.Effect>
+                                                <DropShadowEffect BlurRadius="16" ShadowDepth="4" Opacity="0.55" Color="Black"/>
+                                            </Border.Effect>
+                                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                                <Button x:Name="TrimMuteToggleButton" Style="{StaticResource AppBarIconButton}"
+                                                        Width="30" Height="30" Padding="0" Click="MuteBtn_Click" ToolTip="靜音 (M)">
+                                                    <TextBlock x:Name="FlyoutMuteIcon" Text="&#xE767;" FontFamily="{StaticResource IconFont}" FontSize="14"/>
+                                                </Button>
+                                                <Slider x:Name="VolumeSlider" Width="110" Minimum="0" Maximum="1" Value="1"
+                                                        VerticalAlignment="Center" Margin="6,0,4,0" ValueChanged="VolumeSlider_ValueChanged"/>
+                                            </StackPanel>
+                                        </Border>
+                                    </Popup>
+                                </Grid>
+                            </Grid>
+                        </Border>
+
+                        <!-- Trim-only Floating Export Options Pill (Speed + Max File Size 20/50/95MB, matching Acrylic pill language) -->
+                        <Border x:Name="TrimExportPill" Visibility="Collapsed" Margin="0,8,0,0"
+                                Background="{StaticResource AcrylicPillBrush}"
+                                BorderBrush="{StaticResource BorderSubtleBrush}" BorderThickness="1"
+                                CornerRadius="8" Padding="12,7">
+                            <Grid>
+                                <Grid.RowDefinitions>
+                                    <RowDefinition Height="Auto"/>
+                                    <RowDefinition Height="Auto"/>
+                                </Grid.RowDefinitions>
+
+                                <WrapPanel Grid.Row="0" VerticalAlignment="Center">
+                                    <!-- Speed -->
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,18,0">
+                                        <TextBlock Text="倍速" FontSize="12" Foreground="{StaticResource TextSecondaryBrush}"
+                                                   VerticalAlignment="Center" Margin="0,0,6,0"/>
+                                        <ToggleButton x:Name="Spd05Btn" Content="0.5x" Style="{StaticResource CompactPresetToggle}" Click="SpeedPreset_Click" Tag="0.5"/>
+                                        <ToggleButton x:Name="Spd10Btn" Content="1x"   Style="{StaticResource CompactPresetToggle}" Click="SpeedPreset_Click" Tag="1.0" IsChecked="True"/>
+                                        <ToggleButton x:Name="Spd15Btn" Content="1.5x" Style="{StaticResource CompactPresetToggle}" Click="SpeedPreset_Click" Tag="1.5"/>
+                                        <ToggleButton x:Name="Spd20Btn" Content="2x"   Style="{StaticResource CompactPresetToggle}" Click="SpeedPreset_Click" Tag="2.0"/>
+                                        <TextBox x:Name="CustomSpeedBox" Width="46" Text="1.0" Style="{StaticResource WinUITextBox}"
+                                                 Margin="4,0,0,0" TextChanged="CustomSpeedBox_TextChanged" ToolTip="自訂倍速 (0.1 ~ 16.0)"/>
+                                        <TextBlock Text="x" FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" VerticalAlignment="Center" Margin="3,0,0,0"/>
+                                    </StackPanel>
+
+                                    <!-- Max File Size (Unlimited / 20MB / 50MB / 95MB / Custom) -->
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <TextBlock Text="檔案上限" FontSize="12" Foreground="{StaticResource TextSecondaryBrush}"
+                                                   VerticalAlignment="Center" Margin="0,0,6,0"/>
+                                        <ToggleButton x:Name="SizeUnlimBtn" Content="無上限" Style="{StaticResource CompactPresetToggle}" Click="SizePreset_Click" Tag="0" IsChecked="True"/>
+                                        <ToggleButton x:Name="Size20Btn"    Content="20 MB"  Style="{StaticResource CompactPresetToggle}" Click="SizePreset_Click" Tag="20"/>
+                                        <ToggleButton x:Name="Size50Btn"    Content="50 MB"  Style="{StaticResource CompactPresetToggle}" Click="SizePreset_Click" Tag="50"/>
+                                        <ToggleButton x:Name="Size95Btn"    Content="95 MB"  Style="{StaticResource CompactPresetToggle}" Click="SizePreset_Click" Tag="95"/>
+                                        <TextBox x:Name="CustomSizeBox" Width="48" Text="" Style="{StaticResource WinUITextBox}"
+                                                 Margin="4,0,0,0" TextChanged="CustomSizeBox_TextChanged" ToolTip="自訂大小上限 (MB)"/>
+                                        <TextBlock Text="MB" FontSize="11.5" Foreground="{StaticResource TextSecondaryBrush}" VerticalAlignment="Center" Margin="3,0,0,0"/>
+                                    </StackPanel>
+                                </WrapPanel>
+
+                                <TextBlock x:Name="ExportEstimateText" Grid.Row="1" Margin="0,5,0,0"
+                                           Text="預估輸出：0.00 秒 · 原幀率高品質"
+                                           FontSize="11.5" Foreground="{StaticResource TextSecondaryBrush}"/>
+                            </Grid>
+                        </Border>
+                    </StackPanel>
+                </Grid>
+
+                <!-- Global Toast Notification Banner (works on BOTH Screenshot and Video views!) -->
+                <Border x:Name="ToastBanner" Visibility="Collapsed"
+                        HorizontalAlignment="Center" VerticalAlignment="Top" Margin="0,14,0,0"
+                        Background="{StaticResource AcrylicPillBrush}"
+                        BorderBrush="{StaticResource AccentBrush}" BorderThickness="1"
+                        CornerRadius="6" Padding="14,7" IsHitTestVisible="False">
+                    <Border.Effect>
+                        <DropShadowEffect BlurRadius="16" ShadowDepth="4" Opacity="0.5" Color="Black"/>
+                    </Border.Effect>
+                    <TextBlock x:Name="ToastBannerText" Text="" FontSize="13" Foreground="White"/>
+                </Border>
+
+                <!-- Export Progress Overlay -->
+                <Grid x:Name="ExportOverlay" Visibility="Collapsed" Background="#A8000000">
+                    <Border Width="400" Background="{StaticResource AcrylicPillBrush}"
+                            BorderBrush="{StaticResource BorderStrongBrush}" BorderThickness="1"
+                            CornerRadius="8" Padding="22" HorizontalAlignment="Center" VerticalAlignment="Center">
+                        <Border.Effect>
+                            <DropShadowEffect BlurRadius="24" ShadowDepth="6" Opacity="0.6" Color="Black"/>
+                        </Border.Effect>
+                        <StackPanel>
+                            <TextBlock x:Name="ExportStatusText" Text="正在處理影片..." FontSize="14.5" FontWeight="SemiBold" Margin="0,0,0,12"/>
+                            <ProgressBar x:Name="ExportProgressBar" Height="5" Minimum="0" Maximum="100" Value="0"
+                                         Foreground="{StaticResource AccentBrush}" Background="#30FFFFFF" BorderThickness="0"/>
+                            <TextBlock x:Name="ExportDetailText" Text="" FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" Margin="0,8,0,16"/>
+                            <Button Content="取消" Style="{StaticResource WinUIButton}" HorizontalAlignment="Right" Click="CancelExportBtn_Click"/>
+                        </StackPanel>
+                    </Border>
+                </Grid>
+            </Grid>
+        </Grid>
+
+        <!-- ==================== FULL-PAGE NATIVE SETTINGS VIEW (SettingsView.xbf) ==================== -->
+        <Grid x:Name="SettingsFullPage" Visibility="Collapsed" Background="{StaticResource AppContentBgBrush}">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="48"/>
+                <RowDefinition Height="*"/>
+            </Grid.RowDefinitions>
+
+            <!-- Top Back Bar (SettingsBackButton) -->
+            <Border Grid.Row="0" Background="{StaticResource CommandBarBgBrush}"
+                    BorderBrush="{StaticResource BorderSubtleBrush}" BorderThickness="0,0,0,1" Padding="10,0">
+                <Button x:Name="SettingsBackButton" Style="{StaticResource AppBarIconButton}"
+                        HorizontalAlignment="Left" Click="CloseSettingsBtn_Click" ToolTip="返回 (Esc)">
+                    <TextBlock Text="&#xE72B;" FontFamily="{StaticResource IconFont}" FontSize="14"/>
+                </Button>
+            </Border>
+
+            <!-- Centered Scrollable Settings Stack (exact Windows 11 SettingsView.xbf layout) -->
+            <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto">
+                <StackPanel MaxWidth="780" Margin="32,20,32,36">
+                    <TextBlock Text="設定" FontSize="28" FontWeight="SemiBold" Margin="0,0,0,22"/>
+
+                    <!-- Section 1: 螢幕錄製 (ScreenRecordingHeader) -->
+                    <TextBlock Text="螢幕錄製" FontSize="14" FontWeight="SemiBold" Margin="0,0,0,10"/>
+
+                    <!-- Default FPS -->
+                    <Border Style="{StaticResource SettingsCardBorder}">
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="34"/>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Grid.Column="0" Text="&#xE714;" FontFamily="{StaticResource IconFont}" FontSize="17" VerticalAlignment="Center"/>
+                            <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                                <TextBlock Text="預設錄製幀率 (FPS)" FontSize="14"/>
+                                <TextBlock Text="高幀率錄製將自動搭配 NVIDIA NVENC 硬體加速編碼" FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" Margin="0,2,0,0"/>
+                            </StackPanel>
+                            <ComboBox x:Name="SetFpsComboBox" Grid.Column="2" Style="{StaticResource WinUIComboBox}" Width="116"
+                                      SelectionChanged="SetFpsComboBox_SelectionChanged">
+                                <ComboBoxItem Tag="30" Content="30 FPS"/>
+                                <ComboBoxItem Tag="60" Content="60 FPS"/>
+                                <ComboBoxItem Tag="120" Content="120 FPS"/>
+                            </ComboBox>
+                        </Grid>
+                    </Border>
+
+                    <!-- Auto-save Recordings Expander Card (exact AutoSaveScreenshotsSetting Expander pattern!) -->
+                    <Border Background="{StaticResource CardBgBrush}" BorderBrush="{StaticResource BorderCardBrush}"
+                            BorderThickness="1" CornerRadius="6" Margin="0,0,0,4">
+                        <StackPanel>
+                            <Grid Margin="16,14">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="34"/>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <TextBlock Grid.Column="0" Text="&#xE74E;" FontFamily="{StaticResource IconFont}" FontSize="17" VerticalAlignment="Center"/>
+                                <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                                    <TextBlock Text="自動儲存螢幕錄製" FontSize="14"/>
+                                    <TextBlock Text="錄製完成後自動將 MP4 檔案儲存至指定資料夾" FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" Margin="0,2,0,0"/>
+                                </StackPanel>
+                                <CheckBox x:Name="SetAutoSaveChk" Grid.Column="2" Style="{StaticResource WinUIToggleSwitch}" Click="SettingsChanged_Click"/>
+                            </Grid>
+
+                            <!-- Expanded sub-row (matching native Expander body) -->
+                            <Border x:Name="AutoSaveFolderSubRow" BorderBrush="{StaticResource BorderSubtleBrush}" BorderThickness="0,1,0,0"
+                                    Background="#18000000" Padding="50,12,16,12">
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                    </Grid.ColumnDefinitions>
+                                    <StackPanel Grid.Column="0" VerticalAlignment="Center">
+                                        <TextBlock Text="螢幕錄製儲存位置" FontSize="13"/>
+                                        <TextBlock x:Name="SetAutoSavePathText" Text="" FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" TextTrimming="CharacterEllipsis" Margin="0,2,12,0"/>
+                                    </StackPanel>
+                                    <Button Grid.Column="1" Content="變更" Style="{StaticResource WinUIButton}" Margin="0,0,6,0" Click="BrowseAutoSaveBtn_Click"/>
+                                    <Button Grid.Column="2" Content="開啟資料夾" Style="{StaticResource WinUIButton}" Click="OpenRecordingsFolder_Click"/>
+                                </Grid>
+                            </Border>
+                        </StackPanel>
+                    </Border>
+
+                    <!-- Auto-copy to Clipboard -->
+                    <Border Style="{StaticResource SettingsCardBorder}">
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="34"/>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Grid.Column="0" Text="&#xE8C8;" FontFamily="{StaticResource IconFont}" FontSize="17" VerticalAlignment="Center"/>
+                            <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                                <TextBlock Text="自動複製至剪貼簿" FontSize="14"/>
+                                <TextBlock Text="錄製或套用剪輯後自動將影片檔案複製至剪貼簿" FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" Margin="0,2,0,0"/>
+                            </StackPanel>
+                            <CheckBox x:Name="SetAutoCopyChk" Grid.Column="2" Style="{StaticResource WinUIToggleSwitch}" Click="SettingsChanged_Click"/>
+                        </Grid>
+                    </Border>
+
+                    <!-- Ask to save edited recordings & screenshots (exact native SettingsView.xbf toggles!) -->
+                    <Border Style="{StaticResource SettingsCardBorder}">
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="34"/>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Grid.Column="0" Text="&#xE74E;" FontFamily="{StaticResource IconFont}" FontSize="17" VerticalAlignment="Center"/>
+                            <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                                <TextBlock Text="要求儲存已編輯的螢幕錄製內容" FontSize="14"/>
+                                <TextBlock Text="關閉或離開有尚未儲存修剪變更的影片前先跳出確認提醒" FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" Margin="0,2,0,0"/>
+                            </StackPanel>
+                            <CheckBox x:Name="SetAskSaveRecChk" Grid.Column="2" Style="{StaticResource WinUIToggleSwitch}" Click="SettingsChanged_Click"/>
+                        </Grid>
+                    </Border>
+
+                    <Border Style="{StaticResource SettingsCardBorder}">
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="34"/>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Grid.Column="0" Text="&#xE70F;" FontFamily="{StaticResource IconFont}" FontSize="17" VerticalAlignment="Center"/>
+                            <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                                <TextBlock Text="要求儲存已編輯的螢幕擷取畫面" FontSize="14"/>
+                                <TextBlock Text="關閉或離開有尚未儲存筆跡標註的截圖前先跳出確認提醒" FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" Margin="0,2,0,0"/>
+                            </StackPanel>
+                            <CheckBox x:Name="SetAskSaveShotChk" Grid.Column="2" Style="{StaticResource WinUIToggleSwitch}" Click="SettingsChanged_Click"/>
+                        </Grid>
+                    </Border>
+
+                    <!-- System Audio Default -->
+                    <Border Style="{StaticResource SettingsCardBorder}">
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="34"/>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Grid.Column="0" Text="&#xE767;" FontFamily="{StaticResource IconFont}" FontSize="17" VerticalAlignment="Center"/>
+                            <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                                <TextBlock Text="預設包含系統音訊" FontSize="14"/>
+                                <TextBlock Text="開始螢幕錄製時自動擷取電腦播放的聲音" FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" Margin="0,2,0,0"/>
+                            </StackPanel>
+                            <CheckBox x:Name="SetSysAudioChk" Grid.Column="2" Style="{StaticResource WinUIToggleSwitch}" Click="SettingsChanged_Click"/>
+                        </Grid>
+                    </Border>
+
+                    <!-- Microphone Default -->
+                    <Border Style="{StaticResource SettingsCardBorder}">
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="34"/>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Grid.Column="0" Text="&#xE720;" FontFamily="{StaticResource IconFont}" FontSize="17" VerticalAlignment="Center"/>
+                            <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                                <TextBlock Text="預設包含麥克風輸入" FontSize="14"/>
+                                <TextBlock Text="開始螢幕錄製時同時錄製預設麥克風音訊" FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" Margin="0,2,0,0"/>
+                            </StackPanel>
+                            <CheckBox x:Name="SetMicChk" Grid.Column="2" Style="{StaticResource WinUIToggleSwitch}" Click="SettingsChanged_Click"/>
+                        </Grid>
+                    </Border>
+
+                    <!-- Cursor + Hardware Acceleration -->
+                    <Border Style="{StaticResource SettingsCardBorder}">
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="34"/>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Grid.Column="0" Text="&#xE8B0;" FontFamily="{StaticResource IconFont}" FontSize="17" VerticalAlignment="Center"/>
+                            <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                                <TextBlock Text="錄製時顯示滑鼠游標" FontSize="14"/>
+                                <TextBlock Text="在錄製畫面中保留系統游標顯示" FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" Margin="0,2,0,0"/>
+                            </StackPanel>
+                            <CheckBox x:Name="SetCursorChk" Grid.Column="2" Style="{StaticResource WinUIToggleSwitch}" Click="SettingsChanged_Click"/>
+                        </Grid>
+                    </Border>
+
+                    <Border Style="{StaticResource SettingsCardBorder}">
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="34"/>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Grid.Column="0" Text="&#xE950;" FontFamily="{StaticResource IconFont}" FontSize="17" VerticalAlignment="Center"/>
+                            <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                                <TextBlock Text="啟用 NVIDIA NVENC 硬體加速編碼" FontSize="14"/>
+                                <TextBlock Text="使用 GPU 進行 60/120fps 錄製，大幅降低 CPU 負載" FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" Margin="0,2,0,0"/>
+                            </StackPanel>
+                            <CheckBox x:Name="SetHwEncChk" Grid.Column="2" Style="{StaticResource WinUIToggleSwitch}" Click="SettingsChanged_Click"/>
+                        </Grid>
+                    </Border>
+
+                    <!-- Section 2: 捷徑與偏好移植 -->
+                    <TextBlock Text="捷徑與原版偏好設定移植" FontSize="14" FontWeight="SemiBold" Margin="0,20,0,10"/>
+
+                    <!-- Global Hotkey -->
+                    <Border Style="{StaticResource SettingsCardBorder}">
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="34"/>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Grid.Column="0" Text="&#xE765;" FontFamily="{StaticResource IconFont}" FontSize="17" VerticalAlignment="Center"/>
+                            <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                                <TextBlock Text="獨立全域錄製快捷鍵" FontSize="14"/>
+                                <TextBlock Text="隨時隨地按下即可直接開啟錄影選區（與原版 Win + Shift + S 獨立）" FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" Margin="0,2,0,0"/>
+                            </StackPanel>
+                            <ComboBox x:Name="SetHotkeyComboBox" Grid.Column="2" Style="{StaticResource WinUIComboBox}" Width="148"
+                                      SelectionChanged="SetHotkeyComboBox_SelectionChanged">
+                                <ComboBoxItem Tag="AltShiftS" Content="Alt + Shift + S"/>
+                                <ComboBoxItem Tag="WinAltS" Content="Win + Alt + S"/>
+                                <ComboBoxItem Tag="CtrlShiftR" Content="Ctrl + Shift + R"/>
+                            </ComboBox>
+                        </Grid>
+                    </Border>
+
+                    <!-- Start With Windows (background tray standby like Snipping Tool) -->
+                    <Border Style="{StaticResource SettingsCardBorder}">
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="34"/>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Grid.Column="0" Text="&#xE7E8;" FontFamily="{StaticResource IconFont}" FontSize="17" VerticalAlignment="Center"/>
+                            <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                                <TextBlock Text="登入 Windows 時自動於背景待命" FontSize="14"/>
+                                <TextBlock Text="開機後靜默常駐於系統匣，確保隨時按下快捷鍵即可直接錄影" FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" Margin="0,2,0,0"/>
+                            </StackPanel>
+                            <CheckBox x:Name="SetStartWithWindowsChk" Grid.Column="2" Style="{StaticResource WinUIToggleSwitch}" Click="SettingsChanged_Click"/>
+                        </Grid>
+                    </Border>
+
+                    <!-- Import Native Snipping Tool Preferences -->
+                    <Border Style="{StaticResource SettingsCardBorder}">
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="34"/>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Grid.Column="0" Text="&#xE895;" FontFamily="{StaticResource IconFont}" FontSize="17" VerticalAlignment="Center"/>
+                            <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="0,0,14,0">
+                                <TextBlock Text="從原版 Windows 剪取工具匯入偏好設定" FontSize="14"/>
+                                <TextBlock x:Name="MigrationStatusText" Text="" FontSize="12"
+                                           Foreground="{StaticResource TextSecondaryBrush}" TextWrapping="Wrap" Margin="0,2,0,0"/>
+                            </StackPanel>
+                            <Button Grid.Column="2" Content="重新匯入" Style="{StaticResource WinUIButton}" Click="ReimportSettingsBtn_Click"/>
+                        </Grid>
+                    </Border>
+                </StackPanel>
+            </ScrollViewer>
+        </Grid>
+        <!-- ==================== NATIVE WINUI CONTENTDIALOG: UNSAVED CHANGES CONFIRMATION ==================== -->
+        <!-- Exact Windows 11 Snipping Tool UnsavedContentConfirmationDialog (是否要儲存您的作業？) -->
+        <Grid x:Name="UnsavedDialogOverlay" Visibility="Collapsed" Background="#88000000">
+            <Border Width="420" Background="#FF2B2B2B" BorderBrush="#FF454545" BorderThickness="1"
+                    CornerRadius="8" HorizontalAlignment="Center" VerticalAlignment="Center" ClipToBounds="True">
+                <Border.Effect>
+                    <DropShadowEffect BlurRadius="32" ShadowDepth="8" Opacity="0.65" Color="Black"/>
+                </Border.Effect>
+                <Grid>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/>
+                    </Grid.RowDefinitions>
+
+                    <!-- Body -->
+                    <StackPanel Grid.Row="0" Margin="24,24,24,22">
+                        <TextBlock x:Name="UnsavedDialogTitle" Text="是否要儲存您的作業？"
+                                   FontSize="20" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}"/>
+                        <TextBlock x:Name="UnsavedDialogSubtitle" Text="有尚未儲存的變更。"
+                                   FontSize="14" Foreground="#FFD4D4D4" Margin="0,12,0,0" TextWrapping="Wrap"/>
+                    </StackPanel>
+
+                    <!-- Footer (3 equal-width native ContentDialog buttons) -->
+                    <Border Grid.Row="1" Background="#FF202020" BorderBrush="#FF363636" BorderThickness="0,1,0,0" Padding="24,20">
+                        <UniformGrid Columns="3">
+                            <Button x:Name="UnsavedSaveBtn" Content="儲存" Style="{StaticResource WinUIAccentButton}"
+                                    Height="32" Margin="0,0,4,0" Click="UnsavedDialogBtn_Click" Tag="Save"/>
+                            <Button x:Name="UnsavedDontSaveBtn" Content="不要儲存" Style="{StaticResource WinUIButton}"
+                                    Height="32" Margin="4,0,4,0" Click="UnsavedDialogBtn_Click" Tag="DontSave"/>
+                            <Button x:Name="UnsavedCancelBtn" Content="取消" Style="{StaticResource WinUIButton}"
+                                    Height="32" Margin="4,0,0,0" Click="UnsavedDialogBtn_Click" Tag="Cancel"/>
+                        </UniformGrid>
+                    </Border>
+                </Grid>
+            </Border>
+        </Grid>
+    </Grid>
+</Window>

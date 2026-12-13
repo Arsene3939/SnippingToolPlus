@@ -1,0 +1,90 @@
+using System.Diagnostics;
+using System.IO;
+
+namespace SnippingToolPlus.Services;
+
+public static class FfmpegLocator
+{
+    public static string FfmpegPath { get; private set; } = "ffmpeg";
+    public static string FfprobePath { get; private set; } = "ffprobe";
+    public static bool HasNvenc { get; private set; }
+    public static bool HasDdagrab { get; private set; }
+
+    private static bool _initialized;
+
+    public static void Initialize()
+    {
+        if (_initialized) return;
+        _initialized = true;
+
+        FfmpegPath = FindExecutable("ffmpeg.exe");
+        FfprobePath = FindExecutable("ffprobe.exe");
+
+        try
+        {
+            var enc = RunQuick(FfmpegPath, "-hide_banner -encoders");
+            HasNvenc = enc.Contains("h264_nvenc", StringComparison.OrdinalIgnoreCase);
+
+            var flt = RunQuick(FfmpegPath, "-hide_banner -filters");
+            HasDdagrab = flt.Contains("ddagrab", StringComparison.OrdinalIgnoreCase);
+        }
+        catch
+        {
+            HasNvenc = false;
+            HasDdagrab = false;
+        }
+    }
+
+    private static string FindExecutable(string exeName)
+    {
+        var baseDir = AppDomain.CurrentDomain.BaseDirectory;
+        var candidates = new List<string>
+        {
+            Path.Combine(baseDir, "tools", exeName),
+            Path.Combine(baseDir, exeName),
+        };
+
+        var customDir = Environment.GetEnvironmentVariable("FFMPEG_BIN_DIR");
+        if (!string.IsNullOrWhiteSpace(customDir))
+        {
+            candidates.Insert(0, Path.Combine(customDir.Trim(), exeName));
+        }
+
+        foreach (var c in candidates)
+        {
+            if (File.Exists(c)) return c;
+        }
+
+        // Search PATH
+        var pathEnv = Environment.GetEnvironmentVariable("PATH") ?? "";
+        foreach (var dir in pathEnv.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
+        {
+            try
+            {
+                var full = Path.Combine(dir.Trim(), exeName);
+                if (File.Exists(full)) return full;
+            }
+            catch { }
+        }
+
+        return Path.GetFileNameWithoutExtension(exeName);
+    }
+
+    private static string RunQuick(string exe, string args)
+    {
+        using var p = new Process();
+        p.StartInfo = new ProcessStartInfo
+        {
+            FileName = exe,
+            Arguments = args,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+        };
+        p.Start();
+        var stdout = p.StandardOutput.ReadToEnd();
+        p.WaitForExit(4000);
+        return stdout;
+    }
+}

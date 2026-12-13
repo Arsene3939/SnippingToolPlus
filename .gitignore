@@ -1,0 +1,19 @@
+# Build outputs
+bin/
+obj/
+dist/
+
+# Visual Studio / IDE
+.vs/
+.vscode/
+*.user
+*.suo
+*.cache
+
+# Optional bundled FFmpeg binaries
+tools/*.exe
+tools/*.dll
+
+# OS files
+Thumbs.db
+Desktop.ini
