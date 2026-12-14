@@ -115,30 +115,14 @@
                     <ComboBox x:Name="OverlayModeComboBox" Style="{StaticResource WinUIComboBox}"
                               Width="126" Height="32" ToolTip="選擇擷取模式"
                               SelectionChanged="OverlayModeComboBox_SelectionChanged">
-                        <ComboBoxItem x:Name="ModeItemRect" Tag="0">
-                            <StackPanel Orientation="Horizontal">
-                                <TextBlock Text="&#xF407;" FontFamily="{StaticResource IconFont}" FontSize="13" VerticalAlignment="Center" Margin="0,0,8,0"/>
-                                <TextBlock Text="矩形" VerticalAlignment="Center"/>
-                            </StackPanel>
-                        </ComboBoxItem>
-                        <ComboBoxItem x:Name="ModeItemWindow" Tag="1">
-                            <StackPanel Orientation="Horizontal">
-                                <TextBlock Text="&#xE737;" FontFamily="{StaticResource IconFont}" FontSize="13" VerticalAlignment="Center" Margin="0,0,8,0"/>
-                                <TextBlock Text="視窗" VerticalAlignment="Center"/>
-                            </StackPanel>
-                        </ComboBoxItem>
-                        <ComboBoxItem x:Name="ModeItemFull" Tag="2">
-                            <StackPanel Orientation="Horizontal">
-                                <TextBlock Text="&#xE9A6;" FontFamily="{StaticResource IconFont}" FontSize="13" VerticalAlignment="Center" Margin="0,0,8,0"/>
-                                <TextBlock Text="全螢幕" VerticalAlignment="Center"/>
-                            </StackPanel>
-                        </ComboBoxItem>
-                        <ComboBoxItem x:Name="ModeItemFreeform" Tag="3">
-                            <StackPanel Orientation="Horizontal">
-                                <TextBlock Text="&#xF408;" FontFamily="{StaticResource IconFont}" FontSize="13" VerticalAlignment="Center" Margin="0,0,8,0"/>
-                                <TextBlock Text="任意形狀" VerticalAlignment="Center"/>
-                            </StackPanel>
-                        </ComboBoxItem>
+                        <ComboBox.ItemTemplate>
+                            <DataTemplate>
+                                <StackPanel Orientation="Horizontal">
+                                    <TextBlock Text="{Binding Icon}" FontFamily="{StaticResource IconFont}" FontSize="13" VerticalAlignment="Center" Margin="0,0,8,0"/>
+                                    <TextBlock Text="{Binding Label}" VerticalAlignment="Center"/>
+                                </StackPanel>
+                            </DataTemplate>
+                        </ComboBox.ItemTemplate>
                     </ComboBox>
 
                     <!-- 2B. Screenshot-only: Native "快速標記" (LiveAnnotationModeToggleButton) -->

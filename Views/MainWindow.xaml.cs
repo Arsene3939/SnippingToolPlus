@@ -47,6 +47,7 @@ public partial class MainWindow : Window
     private bool _isReplayingInkHistory;
     private readonly Stack<InkHistoryStep> _inkUndoStack = new();
     private readonly Stack<InkHistoryStep> _inkRedoStack = new();
+    private InkHistoryStep? _savedInkAnchor;
     private bool _isPlaying;
     private bool _isMuted;
     private bool _isTrimMode;
@@ -90,8 +91,8 @@ public partial class MainWindow : Window
                 _inkUndoStack.Push(new InkHistoryStep(args.Added.ToArray(), args.Removed.ToArray()));
                 _inkRedoStack.Clear();
                 UpdateInkUndoRedoButtons();
+                UpdateUnsavedScreenshotState();
             }
-            _hasUnsavedScreenshotEdits = true;
         };
         SyncSettingsUi();
     }
@@ -208,6 +209,7 @@ public partial class MainWindow : Window
         ScreenshotInkCanvas.Strokes.Clear();
         _inkUndoStack.Clear();
         _inkRedoStack.Clear();
+        _savedInkAnchor = null;
         UpdateInkUndoRedoButtons();
         _updatingUi = false;
         _hasUnsavedScreenshotEdits = false;
@@ -1162,6 +1164,14 @@ public partial class MainWindow : Window
         RedoInkBtn.IsEnabled = _inkRedoStack.Count > 0;
     }
 
+    private void UpdateUnsavedScreenshotState()
+    {
+        var currentTop = _inkUndoStack.Count > 0 ? _inkUndoStack.Peek() : null;
+        bool matchesSaved = ReferenceEquals(currentTop, _savedInkAnchor)
+                            || (_savedInkAnchor == null && ScreenshotInkCanvas.Strokes.Count == 0);
+        _hasUnsavedScreenshotEdits = !matchesSaved;
+    }
+
     private void UndoInkBtn_Click(object sender, RoutedEventArgs e)
     {
         if (_inkUndoStack.Count == 0) return;
@@ -1182,6 +1192,7 @@ public partial class MainWindow : Window
         }
         _inkRedoStack.Push(step);
         UpdateInkUndoRedoButtons();
+        UpdateUnsavedScreenshotState();
     }
 
     private void RedoInkBtn_Click(object sender, RoutedEventArgs e)
@@ -1204,6 +1215,7 @@ public partial class MainWindow : Window
         }
         _inkUndoStack.Push(step);
         UpdateInkUndoRedoButtons();
+        UpdateUnsavedScreenshotState();
     }
 
     private void ClearInkBtn_Click(object sender, RoutedEventArgs e)
@@ -1322,6 +1334,7 @@ public partial class MainWindow : Window
                 var finalBmp = RenderAnnotatedScreenshot();
                 ScreenshotService.SavePng(finalBmp, imgDlg.FileName);
                 _currentScreenshotPath = imgDlg.FileName;
+                _savedInkAnchor = _inkUndoStack.Count > 0 ? _inkUndoStack.Peek() : null;
                 _hasUnsavedScreenshotEdits = false;
                 MenuShowCurrentFile.IsEnabled = true;
                 SettingsService.Current.LastSaveAsFolder = Path.GetDirectoryName(imgDlg.FileName) ?? SettingsService.Current.LastSaveAsFolder;

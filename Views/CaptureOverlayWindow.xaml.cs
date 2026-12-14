@@ -23,6 +23,14 @@ public partial class CaptureOverlayWindow : Window
     private enum DragAction { None, DrawNew, Move, Resize, Freeform }
     private enum MarkupActionKind { AddStroke, EraseStroke, AddShape }
     private record MarkupHistoryItem(MarkupActionKind Kind, Stroke? Stroke, UIElement? Shape);
+    private sealed record CaptureModeChoice(int Mode, string Icon, string Label);
+
+    private static readonly CaptureModeChoice ModeChoiceRect = new(0, "\uF407", "矩形");
+    private static readonly CaptureModeChoice ModeChoiceWindow = new(1, "\uE737", "視窗");
+    private static readonly CaptureModeChoice ModeChoiceFull = new(2, "\uE9A6", "全螢幕");
+    private static readonly CaptureModeChoice ModeChoiceFreeform = new(3, "\uF408", "任意形狀");
+    private static readonly CaptureModeChoice[] ScreenshotModeChoices = [ModeChoiceRect, ModeChoiceWindow, ModeChoiceFull, ModeChoiceFreeform];
+    private static readonly CaptureModeChoice[] RecordingModeChoices = [ModeChoiceRect, ModeChoiceWindow, ModeChoiceFull];
 
     private DragAction _dragAction = DragAction.None;
     private string _resizeTag = "";
@@ -178,17 +186,12 @@ public partial class CaptureOverlayWindow : Window
         ScreenshotExtraControls.Visibility = _isRecordingMode ? Visibility.Collapsed : Visibility.Visible;
         RecordingExtraControls.Visibility = _isRecordingMode ? Visibility.Visible : Visibility.Collapsed;
 
-        ModeItemFreeform.Visibility = _isRecordingMode ? Visibility.Collapsed : Visibility.Visible;
         if (_isRecordingMode && _captureMode == 3) _captureMode = 0;
 
-        foreach (ComboBoxItem item in OverlayModeComboBox.Items)
-        {
-            if (item.Tag?.ToString() == _captureMode.ToString())
-            {
-                OverlayModeComboBox.SelectedItem = item;
-                break;
-            }
-        }
+        var modeChoices = _isRecordingMode ? RecordingModeChoices : ScreenshotModeChoices;
+        if (!ReferenceEquals(OverlayModeComboBox.ItemsSource, modeChoices))
+            OverlayModeComboBox.ItemsSource = modeChoices;
+        OverlayModeComboBox.SelectedItem = modeChoices.FirstOrDefault(m => m.Mode == _captureMode) ?? ModeChoiceRect;
 
         QuickMarkupToggleBtn.IsChecked = _quickMarkupEnabled;
         _updatingUi = false;
@@ -507,7 +510,7 @@ public partial class CaptureOverlayWindow : Window
                 {
                     _captureMode = 0;
                     _updatingUi = true;
-                    OverlayModeComboBox.SelectedItem = ModeItemRect;
+                    OverlayModeComboBox.SelectedItem = ModeChoiceRect;
                     _updatingUi = false;
                     UpdateSelectionVisuals();
                 }
@@ -1094,10 +1097,10 @@ public partial class CaptureOverlayWindow : Window
     private void OverlayModeComboBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
         if (_updatingUi) return;
-        if (OverlayModeComboBox.SelectedItem is ComboBoxItem ci && int.TryParse(ci.Tag?.ToString(), out int mode))
+        if (OverlayModeComboBox.SelectedItem is CaptureModeChoice choice)
         {
-            _captureMode = mode;
-            SettingsService.Current.CaptureMode = mode;
+            _captureMode = choice.Mode;
+            SettingsService.Current.CaptureMode = choice.Mode;
             SettingsService.Save();
             ApplyModeUi();
         }
