@@ -319,7 +319,7 @@
                 <Border x:Name="LmInkSubBar" Visibility="Visible" Margin="0,6,0,0" HorizontalAlignment="Left"
                         Background="{StaticResource AcrylicPillBrush}" BorderBrush="{StaticResource BorderStrongBrush}"
                         BorderThickness="1" CornerRadius="8" Padding="8,5">
-                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                    <StackPanel x:Name="LmInkSwatchPanel" Orientation="Horizontal" VerticalAlignment="Center">
                         <TextBlock Text="色彩" FontSize="11.5" Foreground="{StaticResource TextSecondaryBrush}" VerticalAlignment="Center" Margin="2,0,8,0"/>
                         <Button Style="{StaticResource AppBarIconButton}" MinWidth="24" Width="24" Height="24" Padding="0" Click="LmInkColor_Click" Tag="#FFFF3B30"><Ellipse Width="14" Height="14" Fill="#FFFF3B30" Stroke="#88FFFFFF" StrokeThickness="1"/></Button>
                         <Button Style="{StaticResource AppBarIconButton}" MinWidth="24" Width="24" Height="24" Padding="0" Click="LmInkColor_Click" Tag="#FFFFD60A"><Ellipse Width="14" Height="14" Fill="#FFFFD60A" Stroke="#88FFFFFF" StrokeThickness="1"/></Button>
