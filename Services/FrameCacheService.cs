@@ -54,8 +54,14 @@ public sealed class FrameCacheService : IDisposable
             }
         };
         p.Start();
-        var json = await p.StandardOutput.ReadToEndAsync();
+        var stdoutTask = p.StandardOutput.ReadToEndAsync();
+        var stderrTask = p.StandardError.ReadToEndAsync();
+        var json = await stdoutTask;
+        var err = await stderrTask;
         await p.WaitForExitAsync();
+
+        if (p.ExitCode != 0 || string.IsNullOrWhiteSpace(json))
+            throw new InvalidOperationException($"ffprobe 無法解析影片：{err.Trim()}");
 
         using var doc = JsonDocument.Parse(json);
         if (doc.RootElement.TryGetProperty("format", out var fmt))
@@ -234,7 +240,9 @@ public sealed class FrameCacheService : IDisposable
             }
         };
 
+        p.ErrorDataReceived += (_, _) => { };
         p.Start();
+        p.BeginErrorReadLine();
         try
         {
             var stream = p.StandardOutput.BaseStream;
@@ -320,7 +328,9 @@ public sealed class FrameCacheService : IDisposable
                 RedirectStandardError = true
             }
         };
+        p.ErrorDataReceived += (_, _) => { };
         p.Start();
+        p.BeginErrorReadLine();
         var stream = p.StandardOutput.BaseStream;
         int stride = thumbW * 4;
         int frameBytes = stride * thumbHeight;

@@ -1,5 +1,6 @@
 using System.Drawing;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.IO.Pipes;
 using System.Text;
 using System.Windows;
@@ -18,6 +19,7 @@ public partial class App : Application
     private CancellationTokenSource? _ipcCts;
     private GlobalHotkeyService? _hotkey;
     private Forms.NotifyIcon? _trayIcon;
+    private Forms.ToolStripItem? _trayCaptureMenuItem;
     private MainWindow? _mainWindow;
     private bool _isCapturingOrRecording;
 
@@ -270,12 +272,20 @@ public partial class App : Application
         var bar = new RecordingBarWindow(recorder, config, border, anchorPos);
         bar.RecordingStopped += async videoPath =>
         {
-            recorder.Dispose();
-            _isCapturingOrRecording = false;
-            ShowMainWindow();
-            if (!string.IsNullOrEmpty(videoPath) && _mainWindow != null)
+            try
             {
-                await _mainWindow.LoadRecordedVideoAsync(videoPath, isFreshRecording: true);
+                recorder.Dispose();
+                _isCapturingOrRecording = false;
+                ShowMainWindow();
+                if (!string.IsNullOrEmpty(videoPath) && _mainWindow != null)
+                {
+                    await _mainWindow.LoadRecordedVideoAsync(videoPath, isFreshRecording: true);
+                }
+            }
+            catch (Exception ex)
+            {
+                _isCapturingOrRecording = false;
+                MessageBox.Show($"載入錄影檔案失敗：{ex.Message}", "剪取工具 Plus", MessageBoxButton.OK, MessageBoxImage.Warning);
             }
         };
         bar.RecordingDiscarded += () =>
@@ -310,7 +320,7 @@ public partial class App : Application
         };
 
         var menu = new Forms.ContextMenuStrip();
-        menu.Items.Add($"開始錄製 ({SettingsService.Current.HotkeyDisplay})", null, (_, _) => Dispatcher.Invoke(StartNewCaptureFlow));
+        _trayCaptureMenuItem = menu.Items.Add($"新增擷取 / 錄製 ({SettingsService.Current.HotkeyDisplay})", null, (_, _) => Dispatcher.Invoke(StartNewCaptureFlow));
         menu.Items.Add("開啟剪取工具 Plus", null, (_, _) => Dispatcher.Invoke(ShowMainWindow));
         menu.Items.Add(new Forms.ToolStripSeparator());
         menu.Items.Add("結束", null, async (_, _) => await Dispatcher.InvokeAsync(async () =>
@@ -331,11 +341,16 @@ public partial class App : Application
         {
             _trayIcon.Text = $"剪取工具 Plus ({SettingsService.Current.HotkeyDisplay})";
         }
+        if (_trayCaptureMenuItem != null)
+        {
+            _trayCaptureMenuItem.Text = $"新增擷取 / 錄製 ({SettingsService.Current.HotkeyDisplay})";
+        }
     }
 
     public void ExitApplication()
     {
         try { _ipcCts?.Cancel(); } catch { }
+        _mainWindow?.DisposeResources();
         _hotkey?.Dispose();
         if (_trayIcon != null)
         {
@@ -359,6 +374,18 @@ public partial class App : Application
         g.FillEllipse(bg, 2, 2, 28, 28);
         g.DrawEllipse(accent, 3, 3, 26, 26);
         g.FillEllipse(red, 10, 10, 12, 12);
-        return Icon.FromHandle(bmp.GetHicon());
+        IntPtr hIcon = bmp.GetHicon();
+        try
+        {
+            using var tmp = Icon.FromHandle(hIcon);
+            return (Icon)tmp.Clone();
+        }
+        finally
+        {
+            DestroyIcon(hIcon);
+        }
     }
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool DestroyIcon(IntPtr hIcon);
 }
