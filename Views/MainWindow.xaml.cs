@@ -18,6 +18,7 @@ namespace SnippingToolPlus.Views;
 public partial class MainWindow : Window
 {
     private enum TimelineDragMode { None, Playhead, LeftHandle, RightHandle }
+    private record InkHistoryStep(Stroke[] Added, Stroke[] Removed);
 
     private readonly FrameCacheService _frameCache = new();
     private readonly DispatcherTimer _playbackTimer;
@@ -41,7 +42,11 @@ public partial class MainWindow : Window
     private BitmapSource? _currentScreenshot;
     private string _currentScreenshotPath = "";
     private bool _isShowingScreenshot;
-    private Color _inkColor = Color.FromRgb(0xFF, 0x3B, 0x30);
+    private Color _penColor = Color.FromRgb(0xFF, 0x3B, 0x30);
+    private Color _hiColor = Color.FromRgb(0xFF, 0xD6, 0x0A);
+    private bool _isReplayingInkHistory;
+    private readonly Stack<InkHistoryStep> _inkUndoStack = new();
+    private readonly Stack<InkHistoryStep> _inkRedoStack = new();
     private bool _isPlaying;
     private bool _isMuted;
     private bool _isTrimMode;
@@ -77,10 +82,16 @@ public partial class MainWindow : Window
         _toastTimer.Tick += (_, _) => { ToastBanner.Visibility = Visibility.Collapsed; _toastTimer.Stop(); };
 
         ApplyInkTool("Pen");
-        ScreenshotInkCanvas.Strokes.StrokesChanged += (_, _) =>
+        ScreenshotInkCanvas.Strokes.StrokesChanged += (_, args) =>
         {
-            if (_isShowingScreenshot && !_updatingUi)
-                _hasUnsavedScreenshotEdits = ScreenshotInkCanvas.Strokes.Count > 0;
+            if (!_isShowingScreenshot || _updatingUi) return;
+            if (!_isReplayingInkHistory && (args.Added.Count > 0 || args.Removed.Count > 0))
+            {
+                _inkUndoStack.Push(new InkHistoryStep(args.Added.ToArray(), args.Removed.ToArray()));
+                _inkRedoStack.Clear();
+                UpdateInkUndoRedoButtons();
+            }
+            _hasUnsavedScreenshotEdits = true;
         };
         SyncSettingsUi();
     }
@@ -115,14 +126,19 @@ public partial class MainWindow : Window
             ? $"以開始錄製 {s.TargetFps}fps 螢幕畫面（可切換截圖）"
             : $"以開始截圖或切換 {s.TargetFps}fps 螢幕錄製";
 
-        // Sync full-page SettingsView
+        // Sync full-page SettingsView (Snipping + Screen Recording)
+        SetAutoSaveShotChk.IsChecked = s.AutoSaveScreenshots;
+        AutoSaveShotFolderSubRow.Visibility = s.AutoSaveScreenshots ? Visibility.Visible : Visibility.Collapsed;
+        SetAutoSaveShotPathText.Text = s.AutoSaveScreenshotsFolder;
+        SetAutoCopyShotChk.IsChecked = s.AutoCopyScreenshots;
+        SetAskSaveShotChk.IsChecked = s.ConfirmUnsavedScreenshotChanges;
+
         SelectComboByTag(SetFpsComboBox, s.TargetFps.ToString());
         SetAutoSaveChk.IsChecked = s.AutoSaveRecordings;
         AutoSaveFolderSubRow.Visibility = s.AutoSaveRecordings ? Visibility.Visible : Visibility.Collapsed;
         SetAutoSavePathText.Text = s.AutoSaveFolder;
         SetAutoCopyChk.IsChecked = s.AutoCopyRecordingToClipboard;
         SetAskSaveRecChk.IsChecked = s.ConfirmUnsavedRecordingChanges;
-        SetAskSaveShotChk.IsChecked = s.ConfirmUnsavedScreenshotChanges;
         SetSysAudioChk.IsChecked = s.IncludeSystemAudioByDefault;
         SetMicChk.IsChecked = s.IncludeMicrophoneByDefault;
         SetCursorChk.IsChecked = s.IncludeCursorInRecording;
@@ -190,6 +206,9 @@ public partial class MainWindow : Window
         ScreenshotImage.Source = bmp;
         _updatingUi = true;
         ScreenshotInkCanvas.Strokes.Clear();
+        _inkUndoStack.Clear();
+        _inkRedoStack.Clear();
+        UpdateInkUndoRedoButtons();
         _updatingUi = false;
         _hasUnsavedScreenshotEdits = false;
         _hasUnsavedVideoEdits = false;
@@ -979,6 +998,10 @@ public partial class MainWindow : Window
         var res = await RunExportFlowAsync(dlg.FileName);
         if (res.Success)
         {
+            _lastAppliedStartFrame = _trimStartFrame;
+            _lastAppliedEndFrame = _trimEndFrame;
+            _lastAppliedSpeed = _exportSpeed;
+            _lastAppliedMaxSizeMb = _maxSizeMb;
             _hasUnsavedVideoEdits = false;
             ShowToast($"{res.Message} → {Path.GetFileName(dlg.FileName)}");
             return true;
@@ -988,12 +1011,13 @@ public partial class MainWindow : Window
 
     private async Task<ExportResult> RunExportFlowAsync(string outputPath)
     {
-        if (_videoInfo == null) return new ExportResult(false, "", 0, "尚未載入影片");
+        var srcInfo = _originalVideoInfo ?? _videoInfo;
+        if (srcInfo == null) return new ExportResult(false, "", 0, "尚未載入影片");
         StopPlaybackInternal();
 
-        double startSec = _videoInfo.FrameToTime(_trimStartFrame);
-        double endSec = Math.Min(_videoInfo.DurationSeconds, (_trimEndFrame + 1) / _videoInfo.Fps);
-        if (endSec <= startSec) endSec = Math.Min(_videoInfo.DurationSeconds, startSec + _videoInfo.FrameDurationMs / 1000.0);
+        double startSec = srcInfo.FrameToTime(_trimStartFrame);
+        double endSec = Math.Min(srcInfo.DurationSeconds, (_trimEndFrame + 1) / srcInfo.Fps);
+        if (endSec <= startSec) endSec = Math.Min(srcInfo.DurationSeconds, startSec + srcInfo.FrameDurationMs / 1000.0);
 
         var opt = new ExportOptions
         {
@@ -1001,10 +1025,10 @@ public partial class MainWindow : Window
             OutputPath = outputPath,
             StartSeconds = startSec,
             EndSeconds = endSec,
-            TargetFps = _videoInfo.Fps,
+            TargetFps = srcInfo.Fps,
             Speed = _exportSpeed,
             MaxSizeMb = _maxSizeMb,
-            HasAudio = _videoInfo.HasAudio,
+            HasAudio = srcInfo.HasAudio,
             PreferNvenc = SettingsService.Current.PreferHardwareEncoding
         };
 
@@ -1079,17 +1103,35 @@ public partial class MainWindow : Window
         }
         else
         {
+            bool isHi = tool == "Highlighter";
+            var activeColor = isHi ? _hiColor : _penColor;
             ScreenshotInkCanvas.EditingMode = InkCanvasEditingMode.Ink;
             var da = new DrawingAttributes
             {
-                Color = _inkColor,
+                Color = activeColor,
                 FitToCurve = true,
-                IsHighlighter = tool == "Highlighter",
-                Width = tool == "Highlighter" ? 16 : 3.5,
-                Height = tool == "Highlighter" ? 16 : 3.5,
-                StylusTip = tool == "Highlighter" ? StylusTip.Rectangle : StylusTip.Ellipse
+                IsHighlighter = isHi,
+                Width = isHi ? 16 : 3.5,
+                Height = isHi ? 16 : 3.5,
+                StylusTip = isHi ? StylusTip.Rectangle : StylusTip.Ellipse
             };
             ScreenshotInkCanvas.DefaultDrawingAttributes = da;
+            UpdateMainSwatchHighlight(activeColor);
+        }
+    }
+
+    private void UpdateMainSwatchHighlight(Color activeColor)
+    {
+        var accentBrush = (Brush)FindResource("AccentBrush");
+        foreach (var child in MainInkSwatchPanel.Children)
+        {
+            if (child is Button btn && btn.Tag is string hex)
+            {
+                var c = (Color)ColorConverter.ConvertFromString(hex);
+                bool selected = c == activeColor;
+                btn.BorderBrush = selected ? accentBrush : Brushes.Transparent;
+                btn.Background = selected ? new SolidColorBrush(Color.FromArgb(0x28, 0xFF, 0xFF, 0xFF)) : Brushes.Transparent;
+            }
         }
     }
 
@@ -1097,19 +1139,78 @@ public partial class MainWindow : Window
     {
         if (sender is Button b && b.Tag is string hex)
         {
-            _inkColor = (Color)ColorConverter.ConvertFromString(hex);
-            if (EraserToolBtn.IsChecked == true) ApplyInkTool("Pen");
-            else ApplyInkTool(HighlighterToolBtn.IsChecked == true ? "Highlighter" : "Pen");
+            var c = (Color)ColorConverter.ConvertFromString(hex);
+            bool isHi = HighlighterToolBtn.IsChecked == true;
+            if (isHi)
+            {
+                _hiColor = c;
+                MainHiColorDot.Background = new SolidColorBrush(c);
+                ApplyInkTool("Highlighter");
+            }
+            else
+            {
+                _penColor = c;
+                MainPenColorDot.Background = new SolidColorBrush(c);
+                ApplyInkTool("Pen");
+            }
         }
+    }
+
+    private void UpdateInkUndoRedoButtons()
+    {
+        UndoInkBtn.IsEnabled = _inkUndoStack.Count > 0;
+        RedoInkBtn.IsEnabled = _inkRedoStack.Count > 0;
     }
 
     private void UndoInkBtn_Click(object sender, RoutedEventArgs e)
     {
-        if (ScreenshotInkCanvas.Strokes.Count > 0)
-            ScreenshotInkCanvas.Strokes.RemoveAt(ScreenshotInkCanvas.Strokes.Count - 1);
+        if (_inkUndoStack.Count == 0) return;
+        var step = _inkUndoStack.Pop();
+        _isReplayingInkHistory = true;
+        try
+        {
+            foreach (var s in step.Added) ScreenshotInkCanvas.Strokes.Remove(s);
+            foreach (var s in step.Removed)
+            {
+                if (!ScreenshotInkCanvas.Strokes.Contains(s))
+                    ScreenshotInkCanvas.Strokes.Add(s);
+            }
+        }
+        finally
+        {
+            _isReplayingInkHistory = false;
+        }
+        _inkRedoStack.Push(step);
+        UpdateInkUndoRedoButtons();
     }
 
-    private void ClearInkBtn_Click(object sender, RoutedEventArgs e) => ScreenshotInkCanvas.Strokes.Clear();
+    private void RedoInkBtn_Click(object sender, RoutedEventArgs e)
+    {
+        if (_inkRedoStack.Count == 0) return;
+        var step = _inkRedoStack.Pop();
+        _isReplayingInkHistory = true;
+        try
+        {
+            foreach (var s in step.Removed) ScreenshotInkCanvas.Strokes.Remove(s);
+            foreach (var s in step.Added)
+            {
+                if (!ScreenshotInkCanvas.Strokes.Contains(s))
+                    ScreenshotInkCanvas.Strokes.Add(s);
+            }
+        }
+        finally
+        {
+            _isReplayingInkHistory = false;
+        }
+        _inkUndoStack.Push(step);
+        UpdateInkUndoRedoButtons();
+    }
+
+    private void ClearInkBtn_Click(object sender, RoutedEventArgs e)
+    {
+        if (ScreenshotInkCanvas.Strokes.Count == 0) return;
+        ScreenshotInkCanvas.Strokes.Clear();
+    }
 
     private async void NewRecordBtn_Click(object sender, RoutedEventArgs e)
     {
@@ -1177,20 +1278,27 @@ public partial class MainWindow : Window
 
     private async Task OpenMediaPathAsync(string path)
     {
-        var ext = Path.GetExtension(path).ToLowerInvariant();
-        if (ext is ".png" or ".jpg" or ".jpeg" or ".bmp")
+        try
         {
-            var bmp = new BitmapImage();
-            bmp.BeginInit();
-            bmp.CacheOption = BitmapCacheOption.OnLoad;
-            bmp.UriSource = new Uri(path);
-            bmp.EndInit();
-            bmp.Freeze();
-            LoadCapturedScreenshot(bmp, isFreshCapture: false, existingPath: path);
+            var ext = Path.GetExtension(path).ToLowerInvariant();
+            if (ext is ".png" or ".jpg" or ".jpeg" or ".bmp")
+            {
+                var bmp = new BitmapImage();
+                bmp.BeginInit();
+                bmp.CacheOption = BitmapCacheOption.OnLoad;
+                bmp.UriSource = new Uri(path);
+                bmp.EndInit();
+                bmp.Freeze();
+                LoadCapturedScreenshot(bmp, isFreshCapture: false, existingPath: path);
+            }
+            else if (ext is ".mp4" or ".mkv" or ".mov" or ".webm" or ".avi")
+            {
+                await LoadRecordedVideoAsync(path, isFreshRecording: false);
+            }
         }
-        else if (ext is ".mp4" or ".mkv" or ".mov" or ".webm" or ".avi")
+        catch (Exception ex)
         {
-            await LoadRecordedVideoAsync(path, isFreshRecording: false);
+            MessageBox.Show($"無法開啟檔案：{ex.Message}", "剪取工具 Plus", MessageBoxButton.OK, MessageBoxImage.Warning);
         }
     }
 
@@ -1236,12 +1344,27 @@ public partial class MainWindow : Window
         };
         if (dlg.ShowDialog(this) == true)
         {
-            File.Copy(_currentVideoPath, dlg.FileName, overwrite: true);
-            _hasUnsavedVideoEdits = false;
-            SettingsService.Current.LastSaveAsFolder = Path.GetDirectoryName(dlg.FileName) ?? SettingsService.Current.LastSaveAsFolder;
-            SettingsService.Save();
-            ShowToast($"已儲存：{Path.GetFileName(dlg.FileName)}");
-            return true;
+            try
+            {
+                bool sameFile = string.Equals(
+                    Path.GetFullPath(_currentVideoPath),
+                    Path.GetFullPath(dlg.FileName),
+                    StringComparison.OrdinalIgnoreCase);
+                if (!sameFile)
+                {
+                    File.Copy(_currentVideoPath, dlg.FileName, overwrite: true);
+                }
+                _hasUnsavedVideoEdits = false;
+                SettingsService.Current.LastSaveAsFolder = Path.GetDirectoryName(dlg.FileName) ?? SettingsService.Current.LastSaveAsFolder;
+                SettingsService.Save();
+                ShowToast($"已儲存：{Path.GetFileName(dlg.FileName)}");
+                return true;
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show($"儲存失敗：{ex.Message}", "剪取工具 Plus", MessageBoxButton.OK, MessageBoxImage.Warning);
+                return false;
+            }
         }
         return false;
     }
@@ -1264,6 +1387,13 @@ public partial class MainWindow : Window
         var p = _isShowingScreenshot ? _currentScreenshotPath : _currentVideoPath;
         if (string.IsNullOrEmpty(p) || !File.Exists(p)) return;
         Process.Start(new ProcessStartInfo("explorer.exe", $"/select,\"{p}\"") { UseShellExecute = true });
+    }
+
+    private void OpenScreenshotsFolder_Click(object sender, RoutedEventArgs e)
+    {
+        var dir = SettingsService.Current.AutoSaveScreenshotsFolder;
+        if (!Directory.Exists(dir)) Directory.CreateDirectory(dir);
+        Process.Start(new ProcessStartInfo("explorer.exe", $"\"{dir}\"") { UseShellExecute = true });
     }
 
     private void OpenRecordingsFolder_Click(object sender, RoutedEventArgs e)
@@ -1341,10 +1471,12 @@ public partial class MainWindow : Window
     {
         if (_updatingUi) return;
         var s = SettingsService.Current;
+        s.AutoSaveScreenshots = SetAutoSaveShotChk.IsChecked == true;
+        s.AutoCopyScreenshots = SetAutoCopyShotChk.IsChecked == true;
+        s.ConfirmUnsavedScreenshotChanges = SetAskSaveShotChk.IsChecked == true;
         s.AutoSaveRecordings = SetAutoSaveChk.IsChecked == true;
         s.AutoCopyRecordingToClipboard = SetAutoCopyChk.IsChecked == true;
         s.ConfirmUnsavedRecordingChanges = SetAskSaveRecChk.IsChecked == true;
-        s.ConfirmUnsavedScreenshotChanges = SetAskSaveShotChk.IsChecked == true;
         s.IncludeSystemAudioByDefault = SetSysAudioChk.IsChecked == true;
         s.IncludeMicrophoneByDefault = SetMicChk.IsChecked == true;
         s.IncludeCursorInRecording = SetCursorChk.IsChecked == true;
@@ -1353,6 +1485,21 @@ public partial class MainWindow : Window
         SettingsService.SetAutoStart(s.StartWithWindows);
         SettingsService.Save();
         SyncSettingsUi();
+    }
+
+    private void BrowseAutoSaveShotBtn_Click(object sender, RoutedEventArgs e)
+    {
+        using var dlg = new System.Windows.Forms.FolderBrowserDialog
+        {
+            Description = "選擇螢幕擷取畫面自動儲存資料夾",
+            SelectedPath = SettingsService.Current.AutoSaveScreenshotsFolder
+        };
+        if (dlg.ShowDialog() == System.Windows.Forms.DialogResult.OK)
+        {
+            SettingsService.Current.AutoSaveScreenshotsFolder = dlg.SelectedPath;
+            SettingsService.Save();
+            SyncSettingsUi();
+        }
     }
 
     private void BrowseAutoSaveBtn_Click(object sender, RoutedEventArgs e)
@@ -1470,6 +1617,7 @@ public partial class MainWindow : Window
         if (ctrl && e.Key == Key.S) { e.Handled = true; SaveAsBtn_Click(this, new RoutedEventArgs()); return; }
         if (ctrl && e.Key == Key.C) { e.Handled = true; CopyBtn_Click(this, new RoutedEventArgs()); return; }
         if (ctrl && e.Key == Key.Z && _isShowingScreenshot) { e.Handled = true; UndoInkBtn_Click(this, new RoutedEventArgs()); return; }
+        if (ctrl && e.Key == Key.Y && _isShowingScreenshot) { e.Handled = true; RedoInkBtn_Click(this, new RoutedEventArgs()); return; }
 
         if (_isTrimMode && e.Key == Key.Escape)
         {
@@ -1524,5 +1672,14 @@ public partial class MainWindow : Window
         if (!await ConfirmUnsavedChangesAsync()) return;
         StopPlaybackInternal();
         Hide();
+    }
+
+    public void DisposeResources()
+    {
+        StopPlaybackInternal();
+        try { _frameLoadCts?.Cancel(); _frameLoadCts?.Dispose(); } catch { }
+        try { _filmstripCts?.Cancel(); _filmstripCts?.Dispose(); } catch { }
+        try { _exportCts?.Cancel(); _exportCts?.Dispose(); } catch { }
+        _frameCache.Dispose();
     }
 }

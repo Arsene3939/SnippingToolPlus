@@ -163,11 +163,19 @@
                                 Orientation="Horizontal" HorizontalAlignment="Center" VerticalAlignment="Center">
                         <ToggleButton x:Name="PenToolBtn" Style="{StaticResource SubtleIconToggleButton}" IsChecked="True"
                                       Click="InkToolBtn_Click" Tag="Pen" ToolTip="原子筆">
-                            <TextBlock Text="&#xE76D;" FontFamily="{StaticResource IconFont}" FontSize="15"/>
+                            <Grid>
+                                <TextBlock Text="&#xE76D;" FontFamily="{StaticResource IconFont}" FontSize="15"/>
+                                <Border x:Name="MainPenColorDot" Width="12" Height="2.5" CornerRadius="1" Background="#FFFF3B30"
+                                        VerticalAlignment="Bottom" Margin="0,0,0,-4"/>
+                            </Grid>
                         </ToggleButton>
                         <ToggleButton x:Name="HighlighterToolBtn" Style="{StaticResource SubtleIconToggleButton}" Margin="2,0"
                                       Click="InkToolBtn_Click" Tag="Highlighter" ToolTip="螢光筆">
-                            <TextBlock Text="&#xE7E6;" FontFamily="{StaticResource IconFont}" FontSize="15"/>
+                            <Grid>
+                                <TextBlock Text="&#xE7E6;" FontFamily="{StaticResource IconFont}" FontSize="15"/>
+                                <Border x:Name="MainHiColorDot" Width="12" Height="2.5" CornerRadius="1" Background="#FFFFD60A"
+                                        VerticalAlignment="Bottom" Margin="0,0,0,-4"/>
+                            </Grid>
                         </ToggleButton>
                         <ToggleButton x:Name="EraserToolBtn" Style="{StaticResource SubtleIconToggleButton}" Margin="2,0"
                                       Click="InkToolBtn_Click" Tag="Eraser" ToolTip="筆劃橡皮擦">
@@ -177,26 +185,33 @@
                         <Border Width="1" Height="18" Background="{StaticResource BorderSubtleBrush}" Margin="6,0"/>
 
                         <!-- Color Swatches -->
-                        <Button Style="{StaticResource AppBarIconButton}" MinWidth="24" Width="24" Height="24" Padding="0" Click="InkColor_Click" Tag="#FFFF3B30" ToolTip="紅色">
-                            <Ellipse Width="14" Height="14" Fill="#FFFF3B30" Stroke="#66FFFFFF" StrokeThickness="1"/>
-                        </Button>
-                        <Button Style="{StaticResource AppBarIconButton}" MinWidth="24" Width="24" Height="24" Padding="0" Click="InkColor_Click" Tag="#FF60CDFF" ToolTip="藍色">
-                            <Ellipse Width="14" Height="14" Fill="#FF60CDFF" Stroke="#66FFFFFF" StrokeThickness="1"/>
-                        </Button>
-                        <Button Style="{StaticResource AppBarIconButton}" MinWidth="24" Width="24" Height="24" Padding="0" Click="InkColor_Click" Tag="#FFFFD60A" ToolTip="黃色">
-                            <Ellipse Width="14" Height="14" Fill="#FFFFD60A" Stroke="#66FFFFFF" StrokeThickness="1"/>
-                        </Button>
-                        <Button Style="{StaticResource AppBarIconButton}" MinWidth="24" Width="24" Height="24" Padding="0" Click="InkColor_Click" Tag="#FF30D158" ToolTip="綠色">
-                            <Ellipse Width="14" Height="14" Fill="#FF30D158" Stroke="#66FFFFFF" StrokeThickness="1"/>
-                        </Button>
-                        <Button Style="{StaticResource AppBarIconButton}" MinWidth="24" Width="24" Height="24" Padding="0" Click="InkColor_Click" Tag="#FFFFFFFF" ToolTip="白色">
-                            <Ellipse Width="14" Height="14" Fill="#FFFFFFFF" Stroke="#66FFFFFF" StrokeThickness="1"/>
-                        </Button>
+                        <StackPanel x:Name="MainInkSwatchPanel" Orientation="Horizontal" VerticalAlignment="Center">
+                            <Button Style="{StaticResource AppBarIconButton}" MinWidth="24" Width="24" Height="24" Padding="0" Click="InkColor_Click" Tag="#FFFF3B30" ToolTip="紅色">
+                                <Ellipse Width="14" Height="14" Fill="#FFFF3B30" Stroke="#66FFFFFF" StrokeThickness="1"/>
+                            </Button>
+                            <Button Style="{StaticResource AppBarIconButton}" MinWidth="24" Width="24" Height="24" Padding="0" Click="InkColor_Click" Tag="#FF60CDFF" ToolTip="藍色">
+                                <Ellipse Width="14" Height="14" Fill="#FF60CDFF" Stroke="#66FFFFFF" StrokeThickness="1"/>
+                            </Button>
+                            <Button Style="{StaticResource AppBarIconButton}" MinWidth="24" Width="24" Height="24" Padding="0" Click="InkColor_Click" Tag="#FFFFD60A" ToolTip="黃色">
+                                <Ellipse Width="14" Height="14" Fill="#FFFFD60A" Stroke="#66FFFFFF" StrokeThickness="1"/>
+                            </Button>
+                            <Button Style="{StaticResource AppBarIconButton}" MinWidth="24" Width="24" Height="24" Padding="0" Click="InkColor_Click" Tag="#FF30D158" ToolTip="綠色">
+                                <Ellipse Width="14" Height="14" Fill="#FF30D158" Stroke="#66FFFFFF" StrokeThickness="1"/>
+                            </Button>
+                            <Button Style="{StaticResource AppBarIconButton}" MinWidth="24" Width="24" Height="24" Padding="0" Click="InkColor_Click" Tag="#FFFFFFFF" ToolTip="白色">
+                                <Ellipse Width="14" Height="14" Fill="#FFFFFFFF" Stroke="#66FFFFFF" StrokeThickness="1"/>
+                            </Button>
+                        </StackPanel>
 
                         <Border Width="1" Height="18" Background="{StaticResource BorderSubtleBrush}" Margin="6,0"/>
 
-                        <Button Style="{StaticResource AppBarIconButton}" MinWidth="30" Padding="0" Click="UndoInkBtn_Click" ToolTip="復原 (Ctrl+Z)">
+                        <Button x:Name="UndoInkBtn" Style="{StaticResource AppBarIconButton}" MinWidth="30" Padding="0"
+                                IsEnabled="False" Click="UndoInkBtn_Click" ToolTip="復原 (Ctrl+Z)">
                             <TextBlock Text="&#xE7A7;" FontFamily="{StaticResource IconFont}" FontSize="14"/>
+                        </Button>
+                        <Button x:Name="RedoInkBtn" Style="{StaticResource AppBarIconButton}" MinWidth="30" Padding="0" Margin="2,0"
+                                IsEnabled="False" Click="RedoInkBtn_Click" ToolTip="重做 (Ctrl+Y)">
+                            <TextBlock Text="&#xE7A6;" FontFamily="{StaticResource IconFont}" FontSize="14"/>
                         </Button>
                         <Button Style="{StaticResource AppBarIconButton}" MinWidth="30" Padding="0" Click="ClearInkBtn_Click" ToolTip="清除所有筆跡">
                             <TextBlock Text="&#xE74D;" FontFamily="{StaticResource IconFont}" FontSize="14"/>
@@ -223,6 +238,11 @@
                                     <MenuItem Header="開啟檔案" InputGestureText="Ctrl+O" Style="{StaticResource WinUIMenuItem}" Click="OpenFileBtn_Click">
                                         <MenuItem.Icon>
                                             <TextBlock Text="&#xE8E5;" FontFamily="{StaticResource IconFont}" FontSize="14"/>
+                                        </MenuItem.Icon>
+                                    </MenuItem>
+                                    <MenuItem Header="開啟螢幕擷取畫面資料夾" Style="{StaticResource WinUIMenuItem}" Click="OpenScreenshotsFolder_Click">
+                                        <MenuItem.Icon>
+                                            <TextBlock Text="&#xE8B9;" FontFamily="{StaticResource IconFont}" FontSize="14"/>
                                         </MenuItem.Icon>
                                     </MenuItem>
                                     <MenuItem Header="開啟螢幕錄製資料夾" Style="{StaticResource WinUIMenuItem}" Click="OpenRecordingsFolder_Click">
@@ -650,8 +670,82 @@
                 <StackPanel MaxWidth="780" Margin="32,20,32,36">
                     <TextBlock Text="設定" FontSize="28" FontWeight="SemiBold" Margin="0,0,0,22"/>
 
-                    <!-- Section 1: 螢幕錄製 (ScreenRecordingHeader) -->
-                    <TextBlock Text="螢幕錄製" FontSize="14" FontWeight="SemiBold" Margin="0,0,0,10"/>
+                    <!-- Section 1: 螢幕擷取畫面 (SnippingHeader, matches native Windows 11 SettingsView.xbf) -->
+                    <TextBlock Text="螢幕擷取畫面" FontSize="14" FontWeight="SemiBold" Margin="0,0,0,10"/>
+
+                    <!-- Auto-save Screenshots Expander Card -->
+                    <Border Background="{StaticResource CardBgBrush}" BorderBrush="{StaticResource BorderCardBrush}"
+                            BorderThickness="1" CornerRadius="6" Margin="0,0,0,4">
+                        <StackPanel>
+                            <Grid Margin="16,14">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="34"/>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <TextBlock Grid.Column="0" Text="&#xE74E;" FontFamily="{StaticResource IconFont}" FontSize="17" VerticalAlignment="Center"/>
+                                <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                                    <TextBlock Text="自動儲存螢幕擷取畫面" FontSize="14"/>
+                                    <TextBlock Text="截圖完成後自動將 PNG 圖片儲存至指定資料夾" FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" Margin="0,2,0,0"/>
+                                </StackPanel>
+                                <CheckBox x:Name="SetAutoSaveShotChk" Grid.Column="2" Style="{StaticResource WinUIToggleSwitch}" Click="SettingsChanged_Click"/>
+                            </Grid>
+
+                            <Border x:Name="AutoSaveShotFolderSubRow" BorderBrush="{StaticResource BorderSubtleBrush}" BorderThickness="0,1,0,0"
+                                    Background="#18000000" Padding="50,12,16,12">
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                    </Grid.ColumnDefinitions>
+                                    <StackPanel Grid.Column="0" VerticalAlignment="Center">
+                                        <TextBlock Text="螢幕擷取畫面儲存位置" FontSize="13"/>
+                                        <TextBlock x:Name="SetAutoSaveShotPathText" Text="" FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" TextTrimming="CharacterEllipsis" Margin="0,2,12,0"/>
+                                    </StackPanel>
+                                    <Button Grid.Column="1" Content="變更" Style="{StaticResource WinUIButton}" Margin="0,0,6,0" Click="BrowseAutoSaveShotBtn_Click"/>
+                                    <Button Grid.Column="2" Content="開啟資料夾" Style="{StaticResource WinUIButton}" Click="OpenScreenshotsFolder_Click"/>
+                                </Grid>
+                            </Border>
+                        </StackPanel>
+                    </Border>
+
+                    <!-- Auto-copy Screenshots to Clipboard -->
+                    <Border Style="{StaticResource SettingsCardBorder}">
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="34"/>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Grid.Column="0" Text="&#xE8C8;" FontFamily="{StaticResource IconFont}" FontSize="17" VerticalAlignment="Center"/>
+                            <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                                <TextBlock Text="自動複製螢幕擷取畫面至剪貼簿" FontSize="14"/>
+                                <TextBlock Text="截圖完成後自動將圖片複製至剪貼簿" FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" Margin="0,2,0,0"/>
+                            </StackPanel>
+                            <CheckBox x:Name="SetAutoCopyShotChk" Grid.Column="2" Style="{StaticResource WinUIToggleSwitch}" Click="SettingsChanged_Click"/>
+                        </Grid>
+                    </Border>
+
+                    <!-- Ask to save edited screenshots -->
+                    <Border Style="{StaticResource SettingsCardBorder}">
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="34"/>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Grid.Column="0" Text="&#xE70F;" FontFamily="{StaticResource IconFont}" FontSize="17" VerticalAlignment="Center"/>
+                            <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                                <TextBlock Text="要求儲存已編輯的螢幕擷取畫面" FontSize="14"/>
+                                <TextBlock Text="關閉或離開有尚未儲存筆跡標註的截圖前先跳出確認提醒" FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" Margin="0,2,0,0"/>
+                            </StackPanel>
+                            <CheckBox x:Name="SetAskSaveShotChk" Grid.Column="2" Style="{StaticResource WinUIToggleSwitch}" Click="SettingsChanged_Click"/>
+                        </Grid>
+                    </Border>
+
+                    <!-- Section 2: 螢幕錄製 (ScreenRecordingHeader) -->
+                    <TextBlock Text="螢幕錄製" FontSize="14" FontWeight="SemiBold" Margin="0,20,0,10"/>
 
                     <!-- Default FPS -->
                     <Border Style="{StaticResource SettingsCardBorder}">
@@ -744,22 +838,6 @@
                                 <TextBlock Text="關閉或離開有尚未儲存修剪變更的影片前先跳出確認提醒" FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" Margin="0,2,0,0"/>
                             </StackPanel>
                             <CheckBox x:Name="SetAskSaveRecChk" Grid.Column="2" Style="{StaticResource WinUIToggleSwitch}" Click="SettingsChanged_Click"/>
-                        </Grid>
-                    </Border>
-
-                    <Border Style="{StaticResource SettingsCardBorder}">
-                        <Grid>
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="34"/>
-                                <ColumnDefinition Width="*"/>
-                                <ColumnDefinition Width="Auto"/>
-                            </Grid.ColumnDefinitions>
-                            <TextBlock Grid.Column="0" Text="&#xE70F;" FontFamily="{StaticResource IconFont}" FontSize="17" VerticalAlignment="Center"/>
-                            <StackPanel Grid.Column="1" VerticalAlignment="Center">
-                                <TextBlock Text="要求儲存已編輯的螢幕擷取畫面" FontSize="14"/>
-                                <TextBlock Text="關閉或離開有尚未儲存筆跡標註的截圖前先跳出確認提醒" FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" Margin="0,2,0,0"/>
-                            </StackPanel>
-                            <CheckBox x:Name="SetAskSaveShotChk" Grid.Column="2" Style="{StaticResource WinUIToggleSwitch}" Click="SettingsChanged_Click"/>
                         </Grid>
                     </Border>
 
