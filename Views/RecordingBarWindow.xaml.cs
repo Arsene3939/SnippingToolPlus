@@ -1,5 +1,6 @@
 using System.Windows;
 using System.Windows.Input;
+using System.Windows.Media;
 using System.Windows.Threading;
 using SnippingToolPlus.Services;
 
@@ -37,11 +38,11 @@ public partial class RecordingBarWindow : Window
 
         Loaded += (_, _) =>
         {
-            // Morph in-place at the exact same top-center coordinate as the pre-recording pill
+            // Morph in-place centered at the exact same top-center coordinate as the pre-recording pill
             if (_anchorDipPos.HasValue)
             {
-                Left = _anchorDipPos.Value.X - 10; // account for 10px shadow margin
-                Top = _anchorDipPos.Value.Y - 10;
+                Left = _anchorDipPos.Value.X - ActualWidth / 2.0;
+                Top = _anchorDipPos.Value.Y - 10; // account for 10px shadow margin
             }
             else
             {
@@ -64,6 +65,10 @@ public partial class RecordingBarWindow : Window
 
         // Exact native RecordingOverlayToolbar.xbf visual state: DurationTimerControl.Opacity = 0.6 when paused
         TimerText.Opacity = _recorder.IsPaused ? 0.6 : 1.0;
+        RecStatusDot.Fill = _recorder.IsPaused
+            ? new SolidColorBrush(Color.FromRgb(0xFF, 0xB9, 0x00))
+            : (Brush)FindResource("RecordRedBrush");
+        RecStatusDot.Opacity = _recorder.IsPaused ? 0.6 : 1.0;
     }
 
     private void Pill_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)

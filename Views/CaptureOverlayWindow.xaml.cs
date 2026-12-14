@@ -21,7 +21,8 @@ public enum ScreenshotCompletionAction
 public partial class CaptureOverlayWindow : Window
 {
     private enum DragAction { None, DrawNew, Move, Resize, Freeform }
-    private record MarkupHistoryItem(bool IsStroke, Stroke? Stroke, UIElement? Shape);
+    private enum MarkupActionKind { AddStroke, EraseStroke, AddShape }
+    private record MarkupHistoryItem(MarkupActionKind Kind, Stroke? Stroke, UIElement? Shape);
 
     private DragAction _dragAction = DragAction.None;
     private string _resizeTag = "";
@@ -36,6 +37,8 @@ public partial class CaptureOverlayWindow : Window
     private int _captureMode; // 0=Rect, 1=Window, 2=Fullscreen, 3=Freeform
     private bool _countingDown;
     private bool _updatingUi;
+    private bool _isReplayingHistory;
+    private CancellationTokenSource? _countdownCts;
 
     // Live Markup tool state
     private string _activeLmTool = "Pen"; // Pen, Highlighter, Eraser, Shapes
@@ -101,11 +104,25 @@ public partial class CaptureOverlayWindow : Window
         FpsBtnLabel.Text = $"{s.TargetFps} fps";
         UpdateAudioIcons();
 
-        OverlayInkCanvas.StrokeCollected += (_, args) =>
+        OverlayInkCanvas.Strokes.StrokesChanged += (_, args) =>
         {
-            _undoStack.Push(new MarkupHistoryItem(true, args.Stroke, null));
-            _redoStack.Clear();
-            UpdateUndoRedoButtons();
+            if (_isReplayingHistory) return;
+            bool changed = false;
+            foreach (var added in args.Added)
+            {
+                _undoStack.Push(new MarkupHistoryItem(MarkupActionKind.AddStroke, added, null));
+                changed = true;
+            }
+            foreach (var removed in args.Removed)
+            {
+                _undoStack.Push(new MarkupHistoryItem(MarkupActionKind.EraseStroke, removed, null));
+                changed = true;
+            }
+            if (changed)
+            {
+                _redoStack.Clear();
+                UpdateUndoRedoButtons();
+            }
         };
 
         SourceInitialized += (_, _) =>
@@ -139,6 +156,8 @@ public partial class CaptureOverlayWindow : Window
 
         Closed += (_, _) =>
         {
+            try { _countdownCts?.Cancel(); _countdownCts?.Dispose(); } catch { }
+            _countdownCts = null;
             _frozenBitmap?.Dispose();
             _frozenBitmap = null;
         };
@@ -215,7 +234,9 @@ public partial class CaptureOverlayWindow : Window
         WindowHoverBorder.Visibility = Visibility.Collapsed;
         HelperTextBlock.Visibility = Visibility.Collapsed;
 
+        _isReplayingHistory = true;
         OverlayInkCanvas.Strokes.Clear();
+        _isReplayingHistory = false;
         OverlayShapesCanvas.Children.Clear();
         _undoStack.Clear();
         _redoStack.Clear();
@@ -237,7 +258,9 @@ public partial class CaptureOverlayWindow : Window
         _inLiveMarkupStage = false;
         LiveMarkupRegion.Visibility = Visibility.Collapsed;
         LiveMarkupToolbarRoot.Visibility = Visibility.Collapsed;
+        _isReplayingHistory = true;
         OverlayInkCanvas.Strokes.Clear();
+        _isReplayingHistory = false;
         OverlayShapesCanvas.Children.Clear();
         _undoStack.Clear();
         _redoStack.Clear();
@@ -304,9 +327,10 @@ public partial class CaptureOverlayWindow : Window
 
     private void PositionToolbarOnPrimaryMonitor()
     {
-        double primLeftDip = (0 - _virtPhys.Left) / _dpiX;
-        double primTopDip = (0 - _virtPhys.Top) / _dpiY;
-        double primWidthDip = SystemParameters.PrimaryScreenWidth;
+        var prim = _monitors.FirstOrDefault(m => m.IsPrimary);
+        double primLeftDip = prim != null ? (prim.Left - _virtPhys.Left) / _dpiX : (0 - _virtPhys.Left) / _dpiX;
+        double primTopDip = prim != null ? (prim.Top - _virtPhys.Top) / _dpiY : (0 - _virtPhys.Top) / _dpiY;
+        double primWidthDip = prim != null ? prim.Width / _dpiX : SystemParameters.PrimaryScreenWidth;
 
         FloatingToolbar.Measure(new System.Windows.Size(double.PositiveInfinity, double.PositiveInfinity));
         double tbW = FloatingToolbar.DesiredSize.Width;
@@ -320,7 +344,8 @@ public partial class CaptureOverlayWindow : Window
         Canvas.SetLeft(HelperTextBlock, primLeftDip + (primWidthDip - HelperTextBlock.DesiredSize.Width) / 2.0);
         Canvas.SetTop(HelperTextBlock, tbTop + FloatingToolbar.DesiredSize.Height + 18);
 
-        ToolbarScreenDipPos = new System.Windows.Point((_virtPhys.Left / _dpiX) + tbLeft, (_virtPhys.Top / _dpiY) + tbTop);
+        // Store top-center coordinate in screen DIPs so RecordingBarWindow morphs centered in-place
+        ToolbarScreenDipPos = new System.Windows.Point((_virtPhys.Left / _dpiX) + tbLeft + tbW / 2.0, (_virtPhys.Top / _dpiY) + tbTop);
     }
 
     private void UpdateAudioIcons()
@@ -481,6 +506,9 @@ public partial class CaptureOverlayWindow : Window
                 else
                 {
                     _captureMode = 0;
+                    _updatingUi = true;
+                    OverlayModeComboBox.SelectedItem = ModeItemRect;
+                    _updatingUi = false;
                     UpdateSelectionVisuals();
                 }
             }
@@ -681,9 +709,25 @@ public partial class CaptureOverlayWindow : Window
                 Height = isHi ? _hiSize : _penSize,
                 StylusTip = isHi ? StylusTip.Rectangle : StylusTip.Ellipse
             };
+            UpdateLmSwatchHighlight(isHi ? _hiColor : _penColor);
         }
 
         if (_inLiveMarkupStage) PositionLiveMarkupToolbar();
+    }
+
+    private void UpdateLmSwatchHighlight(System.Windows.Media.Color activeColor)
+    {
+        var accentBrush = (System.Windows.Media.Brush)FindResource("AccentBrush");
+        foreach (var child in LmInkSwatchPanel.Children)
+        {
+            if (child is Button btn && btn.Tag is string hex)
+            {
+                var c = (System.Windows.Media.Color)System.Windows.Media.ColorConverter.ConvertFromString(hex);
+                bool selected = c == activeColor;
+                btn.BorderBrush = selected ? accentBrush : System.Windows.Media.Brushes.Transparent;
+                btn.Background = selected ? new SolidColorBrush(System.Windows.Media.Color.FromArgb(0x28, 0xFF, 0xFF, 0xFF)) : System.Windows.Media.Brushes.Transparent;
+            }
+        }
     }
 
     private void LmToolBtn_Click(object sender, RoutedEventArgs e)
@@ -822,9 +866,19 @@ public partial class CaptureOverlayWindow : Window
 
         if (_activeShapeElement != null)
         {
-            _undoStack.Push(new MarkupHistoryItem(false, null, _activeShapeElement));
-            _redoStack.Clear();
-            UpdateUndoRedoButtons();
+            var endPt = e.GetPosition(OverlayShapesCanvas);
+            double dx = endPt.X - _shapeStartPt.X, dy = endPt.Y - _shapeStartPt.Y;
+            double dist = Math.Sqrt(dx * dx + dy * dy);
+            if (dist < 3.0)
+            {
+                OverlayShapesCanvas.Children.Remove(_activeShapeElement);
+            }
+            else
+            {
+                _undoStack.Push(new MarkupHistoryItem(MarkupActionKind.AddShape, null, _activeShapeElement));
+                _redoStack.Clear();
+                UpdateUndoRedoButtons();
+            }
             _activeShapeElement = null;
         }
         e.Handled = true;
@@ -862,8 +916,20 @@ public partial class CaptureOverlayWindow : Window
     {
         if (_undoStack.Count == 0) return;
         var item = _undoStack.Pop();
-        if (item.IsStroke && item.Stroke != null) OverlayInkCanvas.Strokes.Remove(item.Stroke);
-        else if (item.Shape != null) OverlayShapesCanvas.Children.Remove(item.Shape);
+        _isReplayingHistory = true;
+        try
+        {
+            if (item.Kind == MarkupActionKind.AddStroke && item.Stroke != null)
+                OverlayInkCanvas.Strokes.Remove(item.Stroke);
+            else if (item.Kind == MarkupActionKind.EraseStroke && item.Stroke != null && !OverlayInkCanvas.Strokes.Contains(item.Stroke))
+                OverlayInkCanvas.Strokes.Add(item.Stroke);
+            else if (item.Kind == MarkupActionKind.AddShape && item.Shape != null)
+                OverlayShapesCanvas.Children.Remove(item.Shape);
+        }
+        finally
+        {
+            _isReplayingHistory = false;
+        }
         _redoStack.Push(item);
         UpdateUndoRedoButtons();
     }
@@ -872,8 +938,20 @@ public partial class CaptureOverlayWindow : Window
     {
         if (_redoStack.Count == 0) return;
         var item = _redoStack.Pop();
-        if (item.IsStroke && item.Stroke != null) OverlayInkCanvas.Strokes.Add(item.Stroke);
-        else if (item.Shape != null) OverlayShapesCanvas.Children.Add(item.Shape);
+        _isReplayingHistory = true;
+        try
+        {
+            if (item.Kind == MarkupActionKind.AddStroke && item.Stroke != null && !OverlayInkCanvas.Strokes.Contains(item.Stroke))
+                OverlayInkCanvas.Strokes.Add(item.Stroke);
+            else if (item.Kind == MarkupActionKind.EraseStroke && item.Stroke != null)
+                OverlayInkCanvas.Strokes.Remove(item.Stroke);
+            else if (item.Kind == MarkupActionKind.AddShape && item.Shape != null)
+                OverlayShapesCanvas.Children.Add(item.Shape);
+        }
+        finally
+        {
+            _isReplayingHistory = false;
+        }
         _undoStack.Push(item);
         UpdateUndoRedoButtons();
     }
@@ -882,7 +960,9 @@ public partial class CaptureOverlayWindow : Window
     {
         if (OverlayInkCanvas.Strokes.Count > 0 || OverlayShapesCanvas.Children.Count > 0)
         {
+            _isReplayingHistory = true;
             OverlayInkCanvas.Strokes.Clear();
+            _isReplayingHistory = false;
             OverlayShapesCanvas.Children.Clear();
             _undoStack.Clear();
             _redoStack.Clear();
@@ -1077,19 +1157,36 @@ public partial class CaptureOverlayWindow : Window
 
         if (s.CountdownSeconds > 0)
         {
+            _countdownCts?.Cancel();
+            _countdownCts?.Dispose();
+            _countdownCts = new CancellationTokenSource();
+            var ct = _countdownCts.Token;
+
             double cx = _selectionDip.Left + _selectionDip.Width / 2.0;
             double cy = _selectionDip.Top + _selectionDip.Height / 2.0;
             Canvas.SetLeft(CountdownBadge, cx - CountdownBadge.Width / 2.0);
             Canvas.SetTop(CountdownBadge, cy - CountdownBadge.Height / 2.0);
 
             CountdownCanvas.Visibility = Visibility.Visible;
-            for (int c = s.CountdownSeconds; c >= 1; c--)
+            try
             {
-                if (!IsVisible) return;
-                CountdownText.Text = c.ToString();
-                await Task.Delay(850);
+                for (int c = s.CountdownSeconds; c >= 1; c--)
+                {
+                    if (ct.IsCancellationRequested || !IsVisible) return;
+                    CountdownText.Text = c.ToString();
+                    await Task.Delay(1000, ct);
+                }
             }
-            CountdownCanvas.Visibility = Visibility.Collapsed;
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+            finally
+            {
+                CountdownCanvas.Visibility = Visibility.Collapsed;
+            }
+
+            if (ct.IsCancellationRequested || !IsVisible) return;
         }
 
         ResultConfig = new RecordingConfig(
@@ -1110,6 +1207,7 @@ public partial class CaptureOverlayWindow : Window
 
     private void CancelBtn_Click(object sender, RoutedEventArgs e)
     {
+        _countdownCts?.Cancel();
         DialogResult = false;
         Close();
     }
@@ -1121,6 +1219,7 @@ public partial class CaptureOverlayWindow : Window
         if (e.Key == Key.Escape)
         {
             e.Handled = true;
+            _countdownCts?.Cancel();
             DialogResult = false;
             Close();
             return;

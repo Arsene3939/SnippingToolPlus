@@ -268,15 +268,21 @@ public sealed class ScreenRecorderService : IDisposable
 
     private static async Task RunFfmpegQuietAsync(string args)
     {
-        using var p = Process.Start(new ProcessStartInfo
+        using var p = new Process
         {
-            FileName = FfmpegLocator.FfmpegPath,
-            Arguments = args,
-            UseShellExecute = false,
-            CreateNoWindow = true,
-            RedirectStandardError = true
-        });
-        if (p != null) await p.WaitForExitAsync();
+            StartInfo = new ProcessStartInfo
+            {
+                FileName = FfmpegLocator.FfmpegPath,
+                Arguments = args,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardError = true
+            }
+        };
+        p.ErrorDataReceived += (_, _) => { };
+        p.Start();
+        p.BeginErrorReadLine();
+        await p.WaitForExitAsync();
     }
 
     public void Dispose()

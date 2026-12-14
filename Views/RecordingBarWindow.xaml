@@ -32,11 +32,13 @@
                 <Border Width="12" Height="12" CornerRadius="2" Background="{StaticResource RecordRedBrush}"/>
             </Button>
 
-            <!-- 3. DurationTimerControl (dims to Opacity=0.6 when paused, exact native VisualState) -->
+            <!-- 3. Recording indicator dot + DurationTimerControl (dims when paused, exact native VisualState) -->
+            <Ellipse x:Name="RecStatusDot" Width="8" Height="8" Fill="{StaticResource RecordRedBrush}"
+                     VerticalAlignment="Center" Margin="8,0,6,0"/>
             <TextBlock x:Name="TimerText" Text="00:00"
                        FontFamily="{StaticResource UiFont}" FontSize="14" FontWeight="SemiBold"
                        Foreground="{StaticResource TextPrimaryBrush}"
-                       VerticalAlignment="Center" Margin="8,0,6,0" MinWidth="42"/>
+                       VerticalAlignment="Center" Margin="0,0,6,0" MinWidth="42"/>
 
             <TextBlock x:Name="FpsBadgeText" Text="60fps"
                        FontSize="11" Foreground="{StaticResource AccentBrush}"
