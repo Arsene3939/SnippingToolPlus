@@ -45,6 +45,8 @@ public partial class CaptureOverlayWindow : Window
     private int _captureMode; // 0=Rect, 1=Window, 2=Fullscreen, 3=Freeform
     private bool _countingDown;
     private bool _updatingUi;
+    private bool _selectionFromWindow;
+    private bool _hasDraggedRedraw;
     private bool _isReplayingHistory;
     private CancellationTokenSource? _countdownCts;
 
@@ -199,6 +201,7 @@ public partial class CaptureOverlayWindow : Window
         WindowHoverBorder.Visibility = Visibility.Collapsed;
         FreeformPolyline.Visibility = Visibility.Collapsed;
         _freeformDipPts.Clear();
+        _selectionFromWindow = false;
 
         if (!_isRecordingMode)
         {
@@ -454,6 +457,7 @@ public partial class CaptureOverlayWindow : Window
             tag is "TL" or "TC" or "TR" or "ML" or "MR" or "BL" or "BC" or "BR")
         {
             _dragAction = DragAction.Resize;
+            _selectionFromWindow = false;
             _resizeTag = tag;
             _dragStartDip = pos;
             _dragStartRect = _selectionDip;
@@ -509,6 +513,7 @@ public partial class CaptureOverlayWindow : Window
                 else
                 {
                     _captureMode = 0;
+                    _selectionFromWindow = true;
                     _updatingUi = true;
                     OverlayModeComboBox.SelectedItem = ModeChoiceRect;
                     _updatingUi = false;
@@ -531,8 +536,8 @@ public partial class CaptureOverlayWindow : Window
             return;
         }
 
-        // Recording mode move inside selection
-        if (_isRecordingMode && !_selectionDip.IsEmpty && _selectionDip.Contains(pos))
+        // Recording mode move inside custom rectangle selection (when selection came from Window mode, dragging inside redraws a rectangle instead!)
+        if (_isRecordingMode && !_selectionFromWindow && !_selectionDip.IsEmpty && _selectionDip.Contains(pos))
         {
             _dragAction = DragAction.Move;
             _dragStartDip = pos;
@@ -542,12 +547,17 @@ public partial class CaptureOverlayWindow : Window
             return;
         }
 
-        // Draw new selection rectangle
+        // Draw new selection rectangle (if redrawing from a window selection, preserve window rect until user actually drags)
         _dragAction = DragAction.DrawNew;
         _dragStartDip = pos;
-        _selectionDip = new Rect(pos, new System.Windows.Size(0, 0));
+        _dragStartRect = _selectionDip;
+        _hasDraggedRedraw = false;
+        if (!_selectionFromWindow)
+        {
+            _selectionDip = new Rect(pos, new System.Windows.Size(0, 0));
+            UpdateSelectionVisuals();
+        }
         RootGrid.CaptureMouse();
-        UpdateSelectionVisuals();
     }
 
     private void RootGrid_MouseMove(object sender, MouseEventArgs e)
@@ -599,7 +609,7 @@ public partial class CaptureOverlayWindow : Window
 
         if (_dragAction == DragAction.None)
         {
-            RootGrid.Cursor = (_isRecordingMode && !_selectionDip.IsEmpty && _selectionDip.Contains(pos))
+            RootGrid.Cursor = (_isRecordingMode && !_selectionFromWindow && !_selectionDip.IsEmpty && _selectionDip.Contains(pos))
                 ? Cursors.SizeAll
                 : Cursors.Cross;
             return;
@@ -610,6 +620,12 @@ public partial class CaptureOverlayWindow : Window
 
         if (_dragAction == DragAction.DrawNew)
         {
+            if (_selectionFromWindow && !_hasDraggedRedraw)
+            {
+                if (Math.Abs(dx) < 4 && Math.Abs(dy) < 4) return;
+                _hasDraggedRedraw = true;
+                _selectionFromWindow = false;
+            }
             double x = Math.Min(_dragStartDip.X, pos.X);
             double y = Math.Min(_dragStartDip.Y, pos.Y);
             double w = Math.Abs(pos.X - _dragStartDip.X);
