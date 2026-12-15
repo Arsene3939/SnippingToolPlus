@@ -380,7 +380,8 @@
                                       ScrubbingEnabled="True"
                                       Stretch="Uniform"
                                       MediaOpened="VideoPlayer_MediaOpened"
-                                      MediaEnded="VideoPlayer_MediaEnded"/>
+                                      MediaEnded="VideoPlayer_MediaEnded"
+                                      MediaFailed="VideoPlayer_MediaFailed"/>
 
                         <!-- Pixel-exact paused/stepping frame preview -->
                         <Image x:Name="FramePreviewImage"
@@ -466,6 +467,10 @@
                             </Border.Effect>
 
                             <Grid>
+                                <Grid.RowDefinitions>
+                                    <RowDefinition Height="Auto"/>
+                                    <RowDefinition Height="Auto"/>
+                                </Grid.RowDefinitions>
                                 <Grid.ColumnDefinitions>
                                     <ColumnDefinition Width="Auto"/>   <!-- Play/Pause + Frame Step -->
                                     <ColumnDefinition Width="*"/>      <!-- SliderContainer (Scrub + Trim handles) -->
@@ -492,8 +497,11 @@
 
                                 <!-- SliderContainer: Slim Native Track (Playback) / Rounded Trim Track (Trim Mode) -->
                                 <Grid x:Name="TimelineContainer" Grid.Column="1" Height="34" Background="Transparent"
-                                      Cursor="Hand"
+                                      Cursor="Hand" ClipToBounds="True"
                                       SizeChanged="TimelineContainer_SizeChanged"
+                                      PreviewMouseWheel="TimelineContainer_PreviewMouseWheel"
+                                      MouseDown="TimelineContainer_MouseDown"
+                                      MouseUp="TimelineContainer_MouseUp"
                                       MouseLeftButtonDown="TimelineContainer_MouseLeftButtonDown"
                                       MouseMove="TimelineContainer_MouseMove"
                                       MouseLeftButtonUp="TimelineContainer_MouseLeftButtonUp">
@@ -506,10 +514,11 @@
                                     <Border x:Name="TrimTrackBg" Visibility="Collapsed" Height="28" CornerRadius="4"
                                             Background="#FF181818" BorderBrush="#28FFFFFF" BorderThickness="1"
                                             VerticalAlignment="Center" ClipToBounds="True" IsHitTestVisible="False">
-                                        <UniformGrid x:Name="FilmstripGrid" Rows="1" Opacity="0.82"/>
+                                        <UniformGrid x:Name="FilmstripGrid" Rows="1" Opacity="0.82"
+                                                     HorizontalAlignment="Left" VerticalAlignment="Stretch"/>
                                     </Border>
 
-                                    <Canvas x:Name="TimelineCanvas" Height="34" VerticalAlignment="Center">
+                                    <Canvas x:Name="TimelineCanvas" Height="34" VerticalAlignment="Center" ClipToBounds="True">
                                         <!-- Playback Mode Accent progress bar -->
                                         <Rectangle x:Name="SlimProgressFill" Height="4" RadiusX="2" RadiusY="2"
                                                    Fill="{StaticResource AccentBrush}" Canvas.Top="15" IsHitTestVisible="False"/>
@@ -566,6 +575,37 @@
                                             </StackPanel>
                                         </Border>
                                     </Popup>
+                                </Grid>
+
+                                <!-- Trim Zoom Overview Scrollbar & Reset Badge (shown only when zoomed > 1x in Trim Mode) -->
+                                <Grid x:Name="TimelineZoomBar" Grid.Row="1" Grid.Column="1" Visibility="Collapsed" Margin="0,5,0,0">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                    </Grid.ColumnDefinitions>
+
+                                    <Grid x:Name="ZoomOverviewTrack" Grid.Column="0" Height="12" Background="Transparent"
+                                          Cursor="Hand" ClipToBounds="True" VerticalAlignment="Center"
+                                          SizeChanged="ZoomOverviewTrack_SizeChanged"
+                                          PreviewMouseWheel="TimelineContainer_PreviewMouseWheel"
+                                          MouseLeftButtonDown="ZoomOverviewTrack_MouseLeftButtonDown"
+                                          MouseMove="ZoomOverviewTrack_MouseMove"
+                                          MouseLeftButtonUp="ZoomOverviewTrack_MouseLeftButtonUp">
+                                        <Border Height="6" CornerRadius="3" Background="#24FFFFFF" VerticalAlignment="Center" IsHitTestVisible="False"/>
+                                        <Canvas Height="12" ClipToBounds="True" IsHitTestVisible="False">
+                                            <Rectangle x:Name="ZoomMiniTrimRange" Height="6" Canvas.Top="3" RadiusX="3" RadiusY="3"
+                                                       Fill="#5560CDFF"/>
+                                            <Border x:Name="ZoomViewportThumb" Height="8" Canvas.Top="2" CornerRadius="4"
+                                                    Background="#CCFFFFFF" BorderBrush="{StaticResource AccentBrush}" BorderThickness="1"/>
+                                        </Canvas>
+                                    </Grid>
+
+                                    <Button x:Name="ZoomResetBtn" Grid.Column="1" Style="{StaticResource AppBarIconButton}"
+                                            Height="18" MinWidth="42" Padding="6,0" Margin="8,0,0,0"
+                                            Click="ZoomResetBtn_Click" ToolTip="點一下重設縮放 (Ctrl+0)；Ctrl+滾輪縮放、滾輪左右捲動">
+                                        <TextBlock x:Name="ZoomBadgeText" Text="1.0x" FontFamily="{StaticResource MonoFont}"
+                                                   FontSize="10.5" Foreground="{StaticResource AccentBrush}" VerticalAlignment="Center"/>
+                                    </Button>
                                 </Grid>
                             </Grid>
                         </Border>

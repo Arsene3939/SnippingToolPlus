@@ -56,9 +56,9 @@ public sealed class FrameCacheService : IDisposable
         p.Start();
         var stdoutTask = p.StandardOutput.ReadToEndAsync();
         var stderrTask = p.StandardError.ReadToEndAsync();
-        var json = await stdoutTask;
-        var err = await stderrTask;
-        await p.WaitForExitAsync();
+        var json = await stdoutTask.ConfigureAwait(false);
+        var err = await stderrTask.ConfigureAwait(false);
+        await p.WaitForExitAsync().ConfigureAwait(false);
 
         if (p.ExitCode != 0 || string.IsNullOrWhiteSpace(json))
             throw new InvalidOperationException($"ffprobe 無法解析影片：{err.Trim()}");
@@ -67,7 +67,8 @@ public sealed class FrameCacheService : IDisposable
         if (doc.RootElement.TryGetProperty("format", out var fmt))
         {
             if (fmt.TryGetProperty("duration", out var durEl) &&
-                double.TryParse(durEl.GetString(), NumberStyles.Any, CultureInfo.InvariantCulture, out var dur))
+                double.TryParse(durEl.GetString(), NumberStyles.Any, CultureInfo.InvariantCulture, out var dur) &&
+                double.IsFinite(dur) && dur > 0)
             {
                 info.DurationSeconds = dur;
             }
@@ -77,6 +78,9 @@ public sealed class FrameCacheService : IDisposable
                 info.BitrateBps = br;
             }
         }
+
+        int parsedNbFrames = 0;
+        double streamDuration = 0;
 
         if (doc.RootElement.TryGetProperty("streams", out var streams))
         {
@@ -89,20 +93,48 @@ public sealed class FrameCacheService : IDisposable
                     if (st.TryGetProperty("height", out var h)) info.Height = h.GetInt32();
                     if (st.TryGetProperty("codec_name", out var cn)) info.VideoCodec = cn.GetString() ?? "h264";
 
-                    double fps = ParseFraction(st.TryGetProperty("avg_frame_rate", out var afr) ? afr.GetString() : null);
-                    if (fps <= 0 || fps > 1000)
-                        fps = ParseFraction(st.TryGetProperty("r_frame_rate", out var rfr) ? rfr.GetString() : null);
-                    info.Fps = fps > 0 ? fps : 60.0;
+                    if (st.TryGetProperty("duration", out var sdEl) &&
+                        double.TryParse(sdEl.GetString(), NumberStyles.Any, CultureInfo.InvariantCulture, out var sd) &&
+                        double.IsFinite(sd) && sd > 0)
+                    {
+                        streamDuration = sd;
+                    }
+                    else if (st.TryGetProperty("tags", out var tags) &&
+                             TryParseDurationTag(tags, out var tagDur))
+                    {
+                        streamDuration = tagDur;
+                    }
 
                     if (st.TryGetProperty("nb_frames", out var nbf) &&
                         int.TryParse(nbf.GetString(), out var total) && total > 0)
                     {
-                        info.TotalFrames = total;
+                        parsedNbFrames = total;
                     }
-                    else
+
+                    double avgFps = ParseFraction(st.TryGetProperty("avg_frame_rate", out var afr) ? afr.GetString() : null);
+                    double realFps = ParseFraction(st.TryGetProperty("r_frame_rate", out var rfr) ? rfr.GetString() : null);
+
+                    double fps = (avgFps > 0 && avgFps <= 240) ? avgFps
+                               : (realFps > 0 && realFps <= 240) ? realFps
+                               : 0;
+
+                    if (info.DurationSeconds <= 0 && streamDuration > 0)
+                        info.DurationSeconds = streamDuration;
+
+                    if (fps <= 0 && parsedNbFrames > 0 && info.DurationSeconds > 0)
                     {
-                        info.TotalFrames = Math.Max(1, (int)Math.Round(info.DurationSeconds * info.Fps));
+                        double derived = parsedNbFrames / info.DurationSeconds;
+                        if (derived > 0 && derived <= 240) fps = derived;
                     }
+
+                    info.Fps = fps > 0 ? fps : 30.0;
+
+                    if (info.DurationSeconds <= 0 && parsedNbFrames > 0)
+                        info.DurationSeconds = parsedNbFrames / info.Fps;
+
+                    info.TotalFrames = parsedNbFrames > 0
+                        ? parsedNbFrames
+                        : Math.Max(1, (int)Math.Round(info.DurationSeconds * info.Fps));
                 }
                 else if (codecType == "audio")
                 {
@@ -111,8 +143,31 @@ public sealed class FrameCacheService : IDisposable
             }
         }
 
+        if (info.Width <= 0 || info.Height <= 0)
+            throw new InvalidOperationException("檔案不包含有效的視訊串流。");
+
         if (info.TotalFrames <= 0) info.TotalFrames = 1;
+        if (info.DurationSeconds <= 0) info.DurationSeconds = info.TotalFrames / Math.Max(1.0, info.Fps);
         return info;
+    }
+
+    private static bool TryParseDurationTag(JsonElement tags, out double seconds)
+    {
+        seconds = 0;
+        foreach (var prop in tags.EnumerateObject())
+        {
+            if (prop.Name.Equals("DURATION", StringComparison.OrdinalIgnoreCase) ||
+                prop.Name.StartsWith("DURATION-", StringComparison.OrdinalIgnoreCase))
+            {
+                var raw = prop.Value.GetString();
+                if (!string.IsNullOrWhiteSpace(raw) && TimeSpan.TryParse(raw, CultureInfo.InvariantCulture, out var ts) && ts.TotalSeconds > 0)
+                {
+                    seconds = ts.TotalSeconds;
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     public void LoadVideo(VideoInfo info)
@@ -120,6 +175,7 @@ public sealed class FrameCacheService : IDisposable
         Clear();
         _info = info;
         _videoPath = info.FilePath;
+        _lastRequestedFrame = -1;
 
         // Cap preview decode resolution to 1920px wide for ultra-fast frame stepping while staying razor-sharp
         int w = Math.Max(16, info.Width);
@@ -129,8 +185,8 @@ public sealed class FrameCacheService : IDisposable
             h = (int)Math.Round(h * (1920.0 / w));
             w = 1920;
         }
-        _previewW = w & ~1;
-        _previewH = h & ~1;
+        _previewW = Math.Max(2, w & ~1);
+        _previewH = Math.Max(2, h & ~1);
     }
 
     public void Clear()
@@ -172,7 +228,7 @@ public sealed class FrameCacheService : IDisposable
         bool acquired = false;
         try
         {
-            await _decodeSem.WaitAsync(ct);
+            await _decodeSem.WaitAsync(ct).ConfigureAwait(false);
             acquired = true;
 
             if (TryGetCachedFrame(frameIndex, out cached))
@@ -185,14 +241,14 @@ public sealed class FrameCacheService : IDisposable
             int count = Math.Min(BurstFrames, _info.TotalFrames - startFrame);
             if (count <= 0) count = 1;
 
-            await DecodeBurstAsync(startFrame, count, ct);
+            await DecodeBurstAsync(startFrame, count, ct).ConfigureAwait(false);
 
             if (TryGetCachedFrame(frameIndex, out cached))
                 return cached;
 
             if (!ct.IsCancellationRequested)
             {
-                await DecodeBurstAsync(frameIndex, 1, ct);
+                await DecodeBurstAsync(frameIndex, 1, ct).ConfigureAwait(false);
                 TryGetCachedFrame(frameIndex, out cached);
             }
             return cached;
@@ -257,7 +313,7 @@ public sealed class FrameCacheService : IDisposable
                 int read = 0;
                 while (read < frameBytes)
                 {
-                    int n = await stream.ReadAsync(buf.AsMemory(read, frameBytes - read), ct);
+                    int n = await stream.ReadAsync(buf.AsMemory(read, frameBytes - read), ct).ConfigureAwait(false);
                     if (n <= 0) break;
                     read += n;
                 }
@@ -331,29 +387,34 @@ public sealed class FrameCacheService : IDisposable
         p.ErrorDataReceived += (_, _) => { };
         p.Start();
         p.BeginErrorReadLine();
-        var stream = p.StandardOutput.BaseStream;
-        int stride = thumbW * 4;
-        int frameBytes = stride * thumbHeight;
-        var buf = new byte[frameBytes];
-
-        for (int i = 0; i < thumbCount; i++)
+        try
         {
-            if (ct.IsCancellationRequested) break;
-            int read = 0;
-            while (read < frameBytes)
+            var stream = p.StandardOutput.BaseStream;
+            int stride = thumbW * 4;
+            int frameBytes = stride * thumbHeight;
+            var buf = new byte[frameBytes];
+
+            for (int i = 0; i < thumbCount; i++)
             {
-                int n = await stream.ReadAsync(buf.AsMemory(read, frameBytes - read), ct);
-                if (n <= 0) break;
-                read += n;
+                if (ct.IsCancellationRequested) break;
+                int read = 0;
+                while (read < frameBytes)
+                {
+                    int n = await stream.ReadAsync(buf.AsMemory(read, frameBytes - read), ct).ConfigureAwait(false);
+                    if (n <= 0) break;
+                    read += n;
+                }
+                if (read < frameBytes) break;
+
+                var bmp = BitmapSource.Create(thumbW, thumbHeight, 96, 96, PixelFormats.Bgra32, null, buf, stride);
+                bmp.Freeze();
+                list.Add(bmp);
             }
-            if (read < frameBytes) break;
-
-            var bmp = BitmapSource.Create(thumbW, thumbHeight, 96, 96, PixelFormats.Bgra32, null, buf, stride);
-            bmp.Freeze();
-            list.Add(bmp);
         }
-
-        try { if (!p.HasExited) p.Kill(); } catch { }
+        finally
+        {
+            try { if (!p.HasExited) p.Kill(entireProcessTree: true); } catch { }
+        }
         return list;
     }
 
