@@ -9,7 +9,7 @@
         ResizeMode="NoResize"
         PreviewKeyDown="Window_PreviewKeyDown">
 
-    <Grid x:Name="RootGrid" Background="Transparent"
+    <Grid x:Name="RootGrid" Background="#01000000"
           MouseLeftButtonDown="RootGrid_MouseLeftButtonDown"
           MouseMove="RootGrid_MouseMove"
           MouseLeftButtonUp="RootGrid_MouseLeftButtonUp">

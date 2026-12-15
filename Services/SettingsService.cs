@@ -98,9 +98,17 @@ public static class SettingsService
     {
         if (string.IsNullOrWhiteSpace(s.AutoSaveScreenshotsFolder))
         {
-            var pics = Environment.GetFolderPath(Environment.SpecialFolder.MyPictures);
-            var shots = Path.Combine(pics, "Screenshots");
-            s.AutoSaveScreenshotsFolder = Directory.Exists(shots) ? shots : pics;
+            var knownShots = GetKnownScreenshotsFolder();
+            if (!string.IsNullOrWhiteSpace(knownShots) && Directory.Exists(knownShots))
+            {
+                s.AutoSaveScreenshotsFolder = knownShots;
+            }
+            else
+            {
+                var pics = Environment.GetFolderPath(Environment.SpecialFolder.MyPictures);
+                var shots = Path.Combine(pics, "Screenshots");
+                s.AutoSaveScreenshotsFolder = Directory.Exists(shots) ? shots : pics;
+            }
         }
         if (string.IsNullOrWhiteSpace(s.AutoSaveFolder))
         {
@@ -174,6 +182,7 @@ public static class SettingsService
             @"Packages\Microsoft.ScreenSketch_8wekyb3d8bbwe\Settings\settings.dat");
 
         bool hiveRead = false;
+        bool screenshotFolderSynced = false;
         if (File.Exists(settingsDat))
         {
             try
@@ -182,7 +191,7 @@ public static class SettingsService
                 if (parsed.Count > 0)
                 {
                     hiveRead = true;
-                    ApplySnippingToolHiveValues(parsed, target, notes);
+                    screenshotFolderSynced = ApplySnippingToolHiveValues(parsed, target, notes);
                 }
             }
             catch
@@ -192,13 +201,26 @@ public static class SettingsService
             }
         }
 
+        // Fallback: if no custom AutoSaveScreenshotsLocation was set in settings.dat, sync Windows' known Screenshots folder
+        if (!screenshotFolderSynced)
+        {
+            var knownShots = GetKnownScreenshotsFolder();
+            if (!string.IsNullOrWhiteSpace(knownShots) && Directory.Exists(knownShots))
+            {
+                target.AutoSaveScreenshotsFolder = knownShots;
+                notes.Add($"截圖儲存位置: {knownShots}");
+            }
+        }
+
         target.MigratedFromSnippingTool = true;
         target.MigrationNote = string.Join("；", notes);
         return (hiveRead || notes.Count > 0, target.MigrationNote);
     }
 
-    private static void ApplySnippingToolHiveValues(Dictionary<string, object> parsed, AppSettings target, List<string> notes)
+    private static bool ApplySnippingToolHiveValues(Dictionary<string, object> parsed, AppSettings target, List<string> notes)
     {
+        bool screenshotFolderSynced = false;
+
         bool TryGetBool(string[] keys, out bool val)
         {
             foreach (var k in keys)
@@ -227,20 +249,52 @@ public static class SettingsService
             return false;
         }
 
+        // Screenshot preferences (Snipping)
+        if (TryGetBool(["AutoSaveCaptures", "AutoSaveScreenshots", "IsAutoSaveScreenshotsOn", "AutoSaveOriginalScreenshots"], out var autoSaveShots))
+        {
+            target.AutoSaveScreenshots = autoSaveShots;
+            notes.Add($"自動儲存截圖: {(autoSaveShots ? "開" : "關")}");
+        }
+        if (TryGetStr(["AutoSaveScreenshotsLocation", "AutoSaveCapturesLocation"], out var rawShotLoc))
+        {
+            var resolvedShotLoc = ResolvePersistedStoragePath(rawShotLoc);
+            if (!string.IsNullOrWhiteSpace(resolvedShotLoc) && Directory.Exists(resolvedShotLoc))
+            {
+                target.AutoSaveScreenshotsFolder = resolvedShotLoc;
+                screenshotFolderSynced = true;
+                notes.Add($"截圖儲存位置: {resolvedShotLoc}");
+            }
+        }
+        if (TryGetBool(["AutoCopyToClipboard", "IsAutoCopyToClipboardOn", "AutoCopyScreenshots", "IsAutoCopyScreenshotsOn", "AutoCopyCaptures"], out var autoCopyShots))
+        {
+            target.AutoCopyScreenshots = autoCopyShots;
+            notes.Add($"自動複製截圖: {(autoCopyShots ? "開" : "關")}");
+        }
+        if (TryGetBool(["ShowUnsavedScreenshotChangesConfirmations"], out var confirmShot))
+        {
+            target.ConfirmUnsavedScreenshotChanges = confirmShot;
+            notes.Add($"要求儲存已編輯截圖: {(confirmShot ? "開" : "關")}");
+        }
+
+        // Screen Recording preferences
         if (TryGetBool(["AutoSaveScreenRecordings", "AutoSaveRecordings", "IsAutoSaveRecordingsOn"], out var autoSave))
         {
             target.AutoSaveRecordings = autoSave;
             notes.Add($"自動儲存錄影: {(autoSave ? "開" : "關")}");
         }
-        if (TryGetStr(["AutoSaveRecordingsLocation"], out var loc) && Directory.Exists(loc))
+        if (TryGetStr(["AutoSaveRecordingsLocation"], out var rawRecLoc))
         {
-            target.AutoSaveFolder = loc;
-            notes.Add($"自動儲存位置: {loc}");
+            var resolvedRecLoc = ResolvePersistedStoragePath(rawRecLoc);
+            if (!string.IsNullOrWhiteSpace(resolvedRecLoc) && Directory.Exists(resolvedRecLoc))
+            {
+                target.AutoSaveFolder = resolvedRecLoc;
+                notes.Add($"錄影儲存位置: {resolvedRecLoc}");
+            }
         }
         if (TryGetBool(["IsAutoCopyRecordingToClipboardOn", "AutoCopyRecordingToClipboard"], out var autoCopy))
         {
             target.AutoCopyRecordingToClipboard = autoCopy;
-            notes.Add($"自動複製至剪貼簿: {(autoCopy ? "開" : "關")}");
+            notes.Add($"自動複製錄影: {(autoCopy ? "開" : "關")}");
         }
         if (TryGetBool(["IsSystemAudioIncludedInRecording", "IncludeSystemAudio"], out var sysAudio))
         {
@@ -256,10 +310,102 @@ public static class SettingsService
         {
             target.ConfirmUnsavedRecordingChanges = confirmRec;
         }
-        if (TryGetBool(["ShowUnsavedScreenshotChangesConfirmations"], out var confirmShot))
+
+        return screenshotFolderSynced;
+    }
+
+    /// <summary>
+    /// Resolves a Snipping Tool AutoSave*Location value, which may be either a direct folder path
+    /// or a WinRT PersistedStorageItemTable GUID (e.g. "{200818BD-...}") mapped to a Volume GUID FilePath.
+    /// </summary>
+    private static string? ResolvePersistedStoragePath(string rawValue)
+    {
+        var trimmed = rawValue.Trim().Trim('\0');
+        if (string.IsNullOrWhiteSpace(trimmed)) return null;
+
+        var direct = TranslateVolumeGuidPath(trimmed);
+        if (Directory.Exists(direct)) return direct;
+
+        // Look up WinRT PersistedStorageItemTable GUID in HKCU AppModel SystemAppData
+        const string storageBase = @"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\SystemAppData\Microsoft.ScreenSketch_8wekyb3d8bbwe\PersistedStorageItemTable";
+        string[] subTables = ["ManagedByApp", "MostRecentlyUsed"];
+        string[] guidCandidates = trimmed.StartsWith('{')
+            ? [trimmed, trimmed.Trim('{', '}')]
+            : [trimmed, "{" + trimmed + "}"];
+
+        foreach (var table in subTables)
         {
-            target.ConfirmUnsavedScreenshotChanges = confirmShot;
+            foreach (var token in guidCandidates)
+            {
+                try
+                {
+                    using var key = Registry.CurrentUser.OpenSubKey($@"{storageBase}\{table}\{token}");
+                    if (key?.GetValue("FilePath") is string fp && !string.IsNullOrWhiteSpace(fp))
+                    {
+                        var resolved = TranslateVolumeGuidPath(fp);
+                        if (Directory.Exists(resolved)) return resolved;
+                    }
+                }
+                catch { }
+            }
         }
+
+        return null;
+    }
+
+    private static string TranslateVolumeGuidPath(string path)
+    {
+        var p = path.Trim().Trim('\0');
+        if (p.StartsWith(@"\\?\Volume{", StringComparison.OrdinalIgnoreCase))
+        {
+            int endIdx = p.IndexOf("}\\", StringComparison.Ordinal);
+            if (endIdx > 0)
+            {
+                string volPrefix = p.Substring(0, endIdx + 2);
+                string rest = p.Substring(endIdx + 2);
+                foreach (var drive in DriveInfo.GetDrives())
+                {
+                    try
+                    {
+                        var sb = new StringBuilder(128);
+                        if (GetVolumeNameForVolumeMountPointW(drive.Name, sb, (uint)sb.Capacity) &&
+                            string.Equals(sb.ToString(), volPrefix, StringComparison.OrdinalIgnoreCase))
+                        {
+                            return Path.Combine(drive.Name, rest);
+                        }
+                    }
+                    catch { }
+                }
+            }
+        }
+
+        if (p.StartsWith(@"\\?\", StringComparison.Ordinal) && p.Length > 6 && p[5] == ':')
+        {
+            return p.Substring(4);
+        }
+
+        return p;
+    }
+
+    private static string? GetKnownScreenshotsFolder()
+    {
+        try
+        {
+            var folderId = new Guid("B7BEDE81-DF94-4682-A7D8-57A52620B86F"); // FOLDERID_Screenshots
+            if (SHGetKnownFolderPath(ref folderId, 0, IntPtr.Zero, out IntPtr ppszPath) == 0 && ppszPath != IntPtr.Zero)
+            {
+                try
+                {
+                    return Marshal.PtrToStringUni(ppszPath);
+                }
+                finally
+                {
+                    Marshal.FreeCoTaskMem(ppszPath);
+                }
+            }
+        }
+        catch { }
+        return null;
     }
 
     /// <summary>
@@ -307,7 +453,10 @@ public static class SettingsService
                     else if ((dataType == 0x104 || dataType == 0x105) && raw.Length >= 4) // Int32/UInt32
                         result[name] = BitConverter.ToInt32(raw, 0);
                     else if (dataType == 0x10C && raw.Length >= 8) // WinRT String (UTF-16LE + 8-byte FILETIME)
-                        result[name] = Encoding.Unicode.GetString(raw, 0, raw.Length - 8).TrimEnd('\0');
+                    {
+                        int strBytes = (raw.Length - 8) & ~1;
+                        result[name] = Encoding.Unicode.GetString(raw, 0, strBytes).TrimEnd('\0');
+                    }
                 }
             }
             pos += 4;
@@ -317,6 +466,12 @@ public static class SettingsService
 
     [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
     private static extern bool SHGetPathFromIDListW(IntPtr pidl, StringBuilder pszPath);
+
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+    private static extern int SHGetKnownFolderPath(ref Guid rfid, uint dwFlags, IntPtr hToken, out IntPtr ppszPath);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool GetVolumeNameForVolumeMountPointW(string lpszVolumeMountPoint, StringBuilder lpszVolumeName, uint cchBufferLength);
 
     private static string? DecodePidlToPath(byte[] pidlBytes)
     {
