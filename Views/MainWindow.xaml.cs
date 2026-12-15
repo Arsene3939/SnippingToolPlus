@@ -64,6 +64,19 @@ public partial class MainWindow : Window
     private CancellationTokenSource? _frameLoadCts;
     private CancellationTokenSource? _filmstripCts;
     private CancellationTokenSource? _exportCts;
+    private CancellationTokenSource? _proxyCts;
+
+    private string _playbackProxyPath = "";
+    private string _playbackProxySourcePath = "";
+    private bool _isBuildingProxy;
+
+    private double _timelineZoom = 1.0;
+    private double _timelineViewStart = 0.0;
+    private bool _isPanningTimeline;
+    private double _panLastX;
+    private bool _isDraggingZoomThumb;
+    private double _zoomThumbDragOffset;
+    private bool _isPreviewingHandle;
 
     private const double HandleWidth = 11.0;
 
@@ -179,8 +192,7 @@ public partial class MainWindow : Window
         SettingsFullPage.Visibility = Visibility.Collapsed;
         MainContentPage.Visibility = Visibility.Visible;
 
-        StopPlaybackInternal();
-        VideoPlayer.Source = null;
+        CloseVideoPlayerInternal();
 
         _isShowingScreenshot = true;
         _currentScreenshot = bmp;
@@ -270,8 +282,8 @@ public partial class MainWindow : Window
         ScreenshotStageGrid.Visibility = Visibility.Collapsed;
         AnnotationToolbar.Visibility = Visibility.Collapsed;
 
-        StopPlaybackInternal();
-        VideoPlayer.Source = null;
+        CloseVideoPlayerInternal();
+        CleanupProxyFile();
 
         string activePath = path;
         if (isFreshRecording && SettingsService.Current.AutoSaveRecordings)
@@ -296,9 +308,9 @@ public partial class MainWindow : Window
         _lastAppliedMaxSizeMb = 0.0;
         _hasUnsavedVideoEdits = false;
         _hasUnsavedScreenshotEdits = false;
+        ResetTimelineZoom();
 
-        await LoadVideoIntoPlayerAsync(activePath, _originalVideoInfo);
-
+        // Ensure VideoStageGrid is visible BEFORE assigning VideoPlayer.Source so WPF MediaElement mounts and opens reliably!
         InitialViewPanel.Visibility = Visibility.Collapsed;
         VideoStageGrid.Visibility = Visibility.Visible;
         TrimBtnDivider.Visibility = Visibility.Visible;
@@ -306,6 +318,8 @@ public partial class MainWindow : Window
         SaveButton.Visibility = Visibility.Visible;
         CopyButton.Visibility = Visibility.Visible;
         MenuShowCurrentFile.IsEnabled = true;
+
+        await LoadVideoIntoPlayerAsync(activePath, _originalVideoInfo);
 
         SetTrimMode(false);
         SetSpeed(1.0);
@@ -322,26 +336,73 @@ public partial class MainWindow : Window
         }
     }
 
-    private async Task LoadVideoIntoPlayerAsync(string path, VideoInfo? preProbed = null, int initialFrame = 0, bool loadFilmstrip = false)
+    private void CloseVideoPlayerInternal()
     {
         StopPlaybackInternal();
+        try { VideoPlayer.Stop(); } catch { }
+        try { VideoPlayer.Close(); } catch { }
         VideoPlayer.Source = null;
+    }
+
+    private void CleanupProxyFile()
+    {
+        try { _proxyCts?.Cancel(); _proxyCts?.Dispose(); } catch { }
+        _proxyCts = null;
+        _isBuildingProxy = false;
+        if (!string.IsNullOrEmpty(_playbackProxyPath))
+        {
+            var oldProxy = _playbackProxyPath;
+            _playbackProxyPath = "";
+            _playbackProxySourcePath = "";
+            try { if (File.Exists(oldProxy)) File.Delete(oldProxy); } catch { }
+        }
+    }
+
+    private string GetActiveMediaElementPath(string sourcePath)
+    {
+        if (!string.IsNullOrEmpty(_playbackProxyPath) &&
+            string.Equals(_playbackProxySourcePath, sourcePath, StringComparison.OrdinalIgnoreCase) &&
+            File.Exists(_playbackProxyPath))
+        {
+            return _playbackProxyPath;
+        }
+        return sourcePath;
+    }
+
+    private void AssignVideoPlayerSource(string mediaPath)
+    {
+        var fullPath = Path.GetFullPath(mediaPath);
+        VideoPlayer.Source = new Uri(fullPath, UriKind.Absolute);
+        VideoPlayer.Volume = VolumeSlider.Value;
+        VideoPlayer.IsMuted = true; // Temporarily muted during silent prime to prevent any audio blip
+        VideoPlayer.SpeedRatio = _isTrimMode ? _exportSpeed : 1.0;
+        // Prime MediaElement immediately so MediaOpened / MediaFailed fires right away instead of deferring until Play()
+        try
+        {
+            VideoPlayer.Play();
+            VideoPlayer.Pause();
+        }
+        catch { }
+        VideoPlayer.IsMuted = _isMuted;
+    }
+
+    private async Task LoadVideoIntoPlayerAsync(string path, VideoInfo? preProbed = null, int initialFrame = 0, bool loadFilmstrip = false)
+    {
+        CloseVideoPlayerInternal();
 
         _currentVideoPath = path;
         _videoInfo = preProbed ?? await FrameCacheService.ProbeAsync(path);
         _frameCache.LoadVideo(_videoInfo);
 
-        _currentFrame = Math.Clamp(initialFrame, 0, Math.Max(0, _videoInfo.TotalFrames - 1));
         if (!_isTrimMode)
         {
             _trimStartFrame = 0;
             _trimEndFrame = Math.Max(0, _videoInfo.TotalFrames - 1);
         }
+        _currentFrame = TimelineViewportMath.ClampPlayheadFrame(
+            initialFrame, _isTrimMode, _trimStartFrame, _trimEndFrame, _videoInfo.TotalFrames);
 
-        VideoPlayer.Source = new Uri(path);
-        VideoPlayer.Volume = VolumeSlider.Value;
-        VideoPlayer.IsMuted = _isMuted;
-        VideoPlayer.SpeedRatio = _isTrimMode ? _exportSpeed : 1.0;
+        AssignVideoPlayerSource(GetActiveMediaElementPath(path));
 
         UpdateHudAndCounters();
         UpdateTimelineVisuals();
@@ -424,11 +485,67 @@ public partial class MainWindow : Window
         }
     }
 
+    private async Task PreviewFrameWithoutMovingPlayheadAsync(int frameIndex)
+    {
+        if (_videoInfo == null) return;
+        int target = Math.Clamp(frameIndex, 0, Math.Max(0, _videoInfo.TotalFrames - 1));
+
+        var oldCts = _frameLoadCts;
+        _frameLoadCts = new CancellationTokenSource();
+        var ct = _frameLoadCts.Token;
+        try { oldCts?.Cancel(); oldCts?.Dispose(); } catch { }
+
+        if (_frameCache.TryGetCachedFrame(target, out var cached) && cached != null)
+        {
+            FramePreviewImage.Source = cached;
+            FramePreviewImage.Visibility = Visibility.Visible;
+            return;
+        }
+
+        try
+        {
+            if (_dragMode != TimelineDragMode.None)
+            {
+                await Task.Delay(18, ct);
+            }
+
+            var bmp = await _frameCache.GetFrameAsync(target, ct);
+            if (!ct.IsCancellationRequested && bmp != null && !_isPlaying)
+            {
+                FramePreviewImage.Source = bmp;
+                FramePreviewImage.Visibility = Visibility.Visible;
+            }
+        }
+        catch (OperationCanceledException) { }
+        catch { }
+    }
+
     private void StartPlaybackInternal()
     {
         if (_videoInfo == null) return;
-        if (_currentFrame >= _trimEndFrame) _currentFrame = _trimStartFrame;
+        if (_isBuildingProxy)
+        {
+            ShowToast("正在建立相容預覽，請稍候片刻再播放...");
+            return;
+        }
 
+        if (_isTrimMode)
+        {
+            if (_currentFrame < _trimStartFrame || _currentFrame >= _trimEndFrame)
+                _currentFrame = _trimStartFrame;
+        }
+        else if (_currentFrame >= _videoInfo.TotalFrames - 1)
+        {
+            _currentFrame = 0;
+        }
+
+        if (VideoPlayer.Source == null && !string.IsNullOrEmpty(_currentVideoPath))
+        {
+            AssignVideoPlayerSource(GetActiveMediaElementPath(_currentVideoPath));
+        }
+
+        VideoPlayer.IsMuted = _isMuted;
+        VideoPlayer.Volume = VolumeSlider.Value;
         VideoPlayer.SpeedRatio = _isTrimMode ? _exportSpeed : 1.0;
         VideoPlayer.Position = TimeSpan.FromSeconds(_videoInfo.FrameToTime(_currentFrame));
         FramePreviewImage.Visibility = Visibility.Collapsed;
@@ -451,27 +568,112 @@ public partial class MainWindow : Window
         if (!_isPlaying) return;
         var posSec = VideoPlayer.Position.TotalSeconds;
         StopPlaybackInternal();
-        if (_videoInfo != null) await ShowExactFrameAsync(_videoInfo.TimeToFrame(posSec));
+        if (_videoInfo != null)
+        {
+            int f = TimelineViewportMath.ClampPlayheadFrame(
+                _videoInfo.TimeToFrame(posSec), _isTrimMode, _trimStartFrame, _trimEndFrame, _videoInfo.TotalFrames);
+            await ShowExactFrameAsync(f);
+        }
     }
 
     private async void PlaybackTimer_Tick(object? sender, EventArgs e)
     {
         if (!_isPlaying || _videoInfo == null) return;
         int f = _videoInfo.TimeToFrame(VideoPlayer.Position.TotalSeconds);
-        _currentFrame = f;
 
-        if (_isTrimMode && f >= _trimEndFrame)
+        if (_isTrimMode)
         {
-            StopPlaybackInternal();
-            await ShowExactFrameAsync(_trimEndFrame);
-            return;
+            if (f >= _trimEndFrame)
+            {
+                StopPlaybackInternal();
+                await ShowExactFrameAsync(_trimEndFrame);
+                return;
+            }
+            _currentFrame = Math.Clamp(f, _trimStartFrame, _trimEndFrame);
+            if (_timelineZoom > 1.001)
+            {
+                _timelineViewStart = TimelineViewportMath.EnsureFrameVisible(
+                    _timelineZoom, _timelineViewStart, _currentFrame, _videoInfo.TotalFrames);
+            }
+        }
+        else
+        {
+            _currentFrame = f;
         }
 
         UpdateHudAndCounters();
         UpdateTimelineVisuals();
     }
 
-    private void VideoPlayer_MediaOpened(object sender, RoutedEventArgs e) => VideoPlayer.SpeedRatio = _isTrimMode ? _exportSpeed : 1.0;
+    private void VideoPlayer_MediaOpened(object sender, RoutedEventArgs e)
+    {
+        VideoPlayer.IsMuted = _isMuted;
+        VideoPlayer.Volume = VolumeSlider.Value;
+        VideoPlayer.SpeedRatio = _isTrimMode ? _exportSpeed : 1.0;
+    }
+
+    private async void VideoPlayer_MediaFailed(object? sender, ExceptionRoutedEventArgs e)
+    {
+        if (string.IsNullOrEmpty(_currentVideoPath) || !File.Exists(_currentVideoPath)) return;
+
+        // Avoid infinite retry if proxy itself failed or is already being built
+        if (_isBuildingProxy) return;
+        if (!string.IsNullOrEmpty(_playbackProxyPath) &&
+            string.Equals(_playbackProxySourcePath, _currentVideoPath, StringComparison.OrdinalIgnoreCase))
+        {
+            StopPlaybackInternal();
+            ShowToast("此影片無法使用系統播放器預覽，仍可使用逐幀檢視與匯出");
+            return;
+        }
+
+        bool wasPlaying = _isPlaying;
+        StopPlaybackInternal();
+
+        var sourcePath = _currentVideoPath;
+        bool hasAudio = _videoInfo?.HasAudio ?? true;
+        CleanupProxyFile();
+        _isBuildingProxy = true;
+        _proxyCts = new CancellationTokenSource();
+        var ct = _proxyCts.Token;
+
+        ShowToast("此影片格式不支援原生播放，正在背景建立相容預覽...");
+        string proxyPath = Path.Combine(SettingsService.TempRecordingsDir, $"preview_proxy_{Guid.NewGuid():N}.mp4");
+
+        try
+        {
+            bool ok = await VideoExportService.CreateCompatiblePreviewAsync(sourcePath, proxyPath, hasAudio, ct);
+            if (ct.IsCancellationRequested || !string.Equals(_currentVideoPath, sourcePath, StringComparison.OrdinalIgnoreCase))
+            {
+                try { if (File.Exists(proxyPath)) File.Delete(proxyPath); } catch { }
+                return;
+            }
+
+            _isBuildingProxy = false;
+            if (ok)
+            {
+                _playbackProxyPath = proxyPath;
+                _playbackProxySourcePath = sourcePath;
+                AssignVideoPlayerSource(proxyPath);
+                ShowToast("相容預覽已就緒");
+                if (wasPlaying)
+                {
+                    StartPlaybackInternal();
+                }
+            }
+            else
+            {
+                ShowToast("無法建立預覽檔，仍可逐幀檢視與剪輯匯出");
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            try { if (File.Exists(proxyPath)) File.Delete(proxyPath); } catch { }
+        }
+        catch
+        {
+            _isBuildingProxy = false;
+        }
+    }
 
     private async void VideoPlayer_MediaEnded(object sender, RoutedEventArgs e)
     {
@@ -634,9 +836,27 @@ public partial class MainWindow : Window
         RightNudgePanel.Visibility = enabled ? Visibility.Visible : Visibility.Collapsed;
         TrimExportPill.Visibility = enabled ? Visibility.Visible : Visibility.Collapsed;
 
+        if (!enabled)
+        {
+            ResetTimelineZoom();
+        }
+        else if (_videoInfo != null)
+        {
+            _currentFrame = TimelineViewportMath.ClampPlayheadFrame(
+                _currentFrame, true, _trimStartFrame, _trimEndFrame, _videoInfo.TotalFrames);
+        }
+
         UpdateHudAndCounters();
         UpdateTimelineVisuals();
         UpdateExportEstimate();
+    }
+
+    private void ResetTimelineZoom()
+    {
+        _timelineZoom = 1.0;
+        _timelineViewStart = 0.0;
+        _isPanningTimeline = false;
+        _isDraggingZoomThumb = false;
     }
 
     // ==================== FRAME STEPPING & TRIM HANDLES ====================
@@ -645,7 +865,13 @@ public partial class MainWindow : Window
     {
         if (_videoInfo == null) return;
         if (_isPlaying) StopPlaybackInternal();
-        int target = Math.Clamp(_currentFrame + delta, 0, Math.Max(0, _videoInfo.TotalFrames - 1));
+        int target = TimelineViewportMath.ClampPlayheadFrame(
+            _currentFrame + delta, _isTrimMode, _trimStartFrame, _trimEndFrame, _videoInfo.TotalFrames);
+        if (_isTrimMode && _timelineZoom > 1.001)
+        {
+            _timelineViewStart = TimelineViewportMath.EnsureFrameVisible(
+                _timelineZoom, _timelineViewStart, target, _videoInfo.TotalFrames);
+        }
         await ShowExactFrameAsync(target);
     }
 
@@ -662,17 +888,23 @@ public partial class MainWindow : Window
     private async void SetInAtPlayhead_Click(object sender, RoutedEventArgs e)
     {
         if (_videoInfo == null) return;
-        _trimStartFrame = Math.Clamp(_currentFrame, 0, Math.Max(0, _trimEndFrame - 1));
+        var (newStart, newPlayhead) = TimelineViewportMath.ApplyTrimStartChange(
+            _currentFrame, _trimEndFrame, _currentFrame, _videoInfo.TotalFrames);
+        _trimStartFrame = newStart;
+        _currentFrame = newPlayhead;
         UpdateExportEstimate();
-        await ShowExactFrameAsync(_trimStartFrame);
+        await ShowExactFrameAsync(_currentFrame);
     }
 
     private async void SetOutAtPlayhead_Click(object sender, RoutedEventArgs e)
     {
         if (_videoInfo == null) return;
-        _trimEndFrame = Math.Clamp(_currentFrame, Math.Min(_trimStartFrame + 1, _videoInfo.TotalFrames - 1), _videoInfo.TotalFrames - 1);
+        var (newEnd, newPlayhead) = TimelineViewportMath.ApplyTrimEndChange(
+            _currentFrame, _trimStartFrame, _currentFrame, _videoInfo.TotalFrames);
+        _trimEndFrame = newEnd;
+        _currentFrame = newPlayhead;
         UpdateExportEstimate();
-        await ShowExactFrameAsync(_trimEndFrame);
+        await ShowExactFrameAsync(_currentFrame);
     }
 
     private async void NudgeInMinus1_Click(object sender, RoutedEventArgs e) => await NudgeTrimStartAsync(-1);
@@ -684,18 +916,28 @@ public partial class MainWindow : Window
     {
         if (_videoInfo == null) return;
         if (_isPlaying) StopPlaybackInternal();
-        _trimStartFrame = Math.Clamp(_trimStartFrame + delta, 0, Math.Max(0, _trimEndFrame - 1));
+        var (newStart, newPlayhead) = TimelineViewportMath.ApplyTrimStartChange(
+            _trimStartFrame + delta, _trimEndFrame, _currentFrame, _videoInfo.TotalFrames);
+        _trimStartFrame = newStart;
+        _currentFrame = newPlayhead;
+        UpdateHudAndCounters();
+        UpdateTimelineVisuals();
         UpdateExportEstimate();
-        await ShowExactFrameAsync(_trimStartFrame);
+        await PreviewFrameWithoutMovingPlayheadAsync(_trimStartFrame);
     }
 
     private async Task NudgeTrimEndAsync(int delta)
     {
         if (_videoInfo == null) return;
         if (_isPlaying) StopPlaybackInternal();
-        _trimEndFrame = Math.Clamp(_trimEndFrame + delta, Math.Min(_trimStartFrame + 1, _videoInfo.TotalFrames - 1), _videoInfo.TotalFrames - 1);
+        var (newEnd, newPlayhead) = TimelineViewportMath.ApplyTrimEndChange(
+            _trimEndFrame + delta, _trimStartFrame, _currentFrame, _videoInfo.TotalFrames);
+        _trimEndFrame = newEnd;
+        _currentFrame = newPlayhead;
+        UpdateHudAndCounters();
+        UpdateTimelineVisuals();
         UpdateExportEstimate();
-        await ShowExactFrameAsync(_trimEndFrame);
+        await PreviewFrameWithoutMovingPlayheadAsync(_trimEndFrame);
     }
 
     // ==================== INTERACTIVE TIMELINE ====================
@@ -704,17 +946,18 @@ public partial class MainWindow : Window
     {
         if (_videoInfo == null || _videoInfo.TotalFrames <= 1) return _isTrimMode ? HandleWidth : 7;
         double pad = _isTrimMode ? HandleWidth : 7;
-        double trackW = Math.Max(1, TimelineContainer.ActualWidth - pad * 2);
-        return pad + (frame / (double)(_videoInfo.TotalFrames - 1)) * trackW;
+        double zoom = _isTrimMode ? _timelineZoom : 1.0;
+        double viewStart = _isTrimMode ? _timelineViewStart : 0.0;
+        return TimelineViewportMath.FrameToX(frame, _videoInfo.TotalFrames, TimelineContainer.ActualWidth, pad, zoom, viewStart);
     }
 
     private int XToFrame(double x)
     {
         if (_videoInfo == null || _videoInfo.TotalFrames <= 1) return 0;
         double pad = _isTrimMode ? HandleWidth : 7;
-        double trackW = Math.Max(1, TimelineContainer.ActualWidth - pad * 2);
-        double frac = Math.Clamp((x - pad) / trackW, 0.0, 1.0);
-        return (int)Math.Round(frac * (_videoInfo.TotalFrames - 1));
+        double zoom = _isTrimMode ? _timelineZoom : 1.0;
+        double viewStart = _isTrimMode ? _timelineViewStart : 0.0;
+        return TimelineViewportMath.XToFrame(x, _videoInfo.TotalFrames, TimelineContainer.ActualWidth, pad, zoom, viewStart);
     }
 
     private void UpdateTimelineVisuals()
@@ -722,38 +965,66 @@ public partial class MainWindow : Window
         double w = TimelineContainer.ActualWidth;
         if (w <= 24 || _videoInfo == null) return;
 
-        double playX = FrameToX(_currentFrame);
-
         if (_isTrimMode)
         {
-            double leftX = FrameToX(_trimStartFrame);
-            double rightX = FrameToX(_trimEndFrame);
+            (_timelineZoom, _timelineViewStart) = TimelineViewportMath.ClampViewport(
+                _timelineZoom, _timelineViewStart, _videoInfo.TotalFrames);
 
-            LeftHandle.Visibility = Visibility.Visible;
-            RightHandle.Visibility = Visibility.Visible;
-            TrimTopRail.Visibility = Visibility.Visible;
-            TrimBottomRail.Visibility = Visibility.Visible;
-            LeftDimMask.Visibility = Visibility.Visible;
-            RightDimMask.Visibility = Visibility.Visible;
+            bool isZoomed = _timelineZoom > 1.001;
+            TimelineZoomBar.Visibility = isZoomed ? Visibility.Visible : Visibility.Collapsed;
+            double ovW = ZoomOverviewTrack.ActualWidth > 10 ? ZoomOverviewTrack.ActualWidth : Math.Max(1.0, w - 50.0);
 
-            Canvas.SetLeft(LeftHandle, leftX - HandleWidth);
-            Canvas.SetLeft(RightHandle, rightX);
+            var layout = TimelineViewportMath.ComputeTrimLayout(
+                containerWidth: w,
+                overviewWidth: ovW,
+                handleWidth: HandleWidth,
+                trimStartFrame: _trimStartFrame,
+                trimEndFrame: _trimEndFrame,
+                currentFrame: _currentFrame,
+                totalFrames: _videoInfo.TotalFrames,
+                zoom: _timelineZoom,
+                viewStart: _timelineViewStart);
 
+            LeftHandle.Visibility = layout.LeftHandleVisible ? Visibility.Visible : Visibility.Collapsed;
+            if (layout.LeftHandleVisible) Canvas.SetLeft(LeftHandle, layout.LeftHandleLeft);
+
+            RightHandle.Visibility = layout.RightHandleVisible ? Visibility.Visible : Visibility.Collapsed;
+            if (layout.RightHandleVisible) Canvas.SetLeft(RightHandle, layout.RightHandleLeft);
+
+            LeftDimMask.Visibility = layout.LeftDimVisible ? Visibility.Visible : Visibility.Collapsed;
             Canvas.SetLeft(LeftDimMask, 0);
-            LeftDimMask.Width = Math.Max(0, leftX - HandleWidth);
+            LeftDimMask.Width = layout.LeftDimWidth;
 
-            Canvas.SetLeft(RightDimMask, rightX + HandleWidth);
-            RightDimMask.Width = Math.Max(0, w - (rightX + HandleWidth));
+            RightDimMask.Visibility = layout.RightDimVisible ? Visibility.Visible : Visibility.Collapsed;
+            Canvas.SetLeft(RightDimMask, layout.RightDimLeft);
+            RightDimMask.Width = layout.RightDimWidth;
 
-            Canvas.SetLeft(TrimTopRail, leftX);
-            TrimTopRail.Width = Math.Max(0, rightX - leftX);
-            Canvas.SetLeft(TrimBottomRail, leftX);
-            TrimBottomRail.Width = Math.Max(0, rightX - leftX);
+            var railVis = layout.RailVisible ? Visibility.Visible : Visibility.Collapsed;
+            TrimTopRail.Visibility = railVis;
+            TrimBottomRail.Visibility = railVis;
+            Canvas.SetLeft(TrimTopRail, layout.RailLeft);
+            TrimTopRail.Width = layout.RailWidth;
+            Canvas.SetLeft(TrimBottomRail, layout.RailLeft);
+            TrimBottomRail.Width = layout.RailWidth;
 
-            Canvas.SetLeft(PlayheadLine, playX - 1);
+            PlayheadLine.Visibility = layout.PlayheadVisible ? Visibility.Visible : Visibility.Collapsed;
+            if (layout.PlayheadVisible) Canvas.SetLeft(PlayheadLine, layout.PlayheadLeft);
+
+            FilmstripGrid.Width = layout.FilmstripWidth;
+            FilmstripGrid.Margin = new Thickness(layout.FilmstripLeft, 0, 0, 0);
+
+            if (isZoomed)
+            {
+                Canvas.SetLeft(ZoomMiniTrimRange, layout.MiniTrimLeft);
+                ZoomMiniTrimRange.Width = layout.MiniTrimWidth;
+                Canvas.SetLeft(ZoomViewportThumb, layout.ScrollThumbLeft);
+                ZoomViewportThumb.Width = layout.ScrollThumbWidth;
+                ZoomBadgeText.Text = $"{_timelineZoom:0.#}x";
+            }
         }
         else
         {
+            TimelineZoomBar.Visibility = Visibility.Collapsed;
             LeftHandle.Visibility = Visibility.Collapsed;
             RightHandle.Visibility = Visibility.Collapsed;
             TrimTopRail.Visibility = Visibility.Collapsed;
@@ -761,6 +1032,7 @@ public partial class MainWindow : Window
             LeftDimMask.Visibility = Visibility.Collapsed;
             RightDimMask.Visibility = Visibility.Collapsed;
 
+            double playX = FrameToX(_currentFrame);
             Canvas.SetLeft(SlimProgressFill, 0);
             SlimProgressFill.Width = Math.Max(0, playX);
             Canvas.SetLeft(PlayheadThumb, playX - 7);
@@ -768,6 +1040,57 @@ public partial class MainWindow : Window
     }
 
     private void TimelineContainer_SizeChanged(object sender, SizeChangedEventArgs e) => UpdateTimelineVisuals();
+    private void ZoomOverviewTrack_SizeChanged(object sender, SizeChangedEventArgs e) => UpdateTimelineVisuals();
+
+    private void TimelineContainer_PreviewMouseWheel(object sender, MouseWheelEventArgs e)
+    {
+        if (!_isTrimMode || _videoInfo == null || _videoInfo.TotalFrames <= 1) return;
+
+        if (Keyboard.Modifiers.HasFlag(ModifierKeys.Control))
+        {
+            var pos = e.GetPosition(TimelineContainer);
+            (_timelineZoom, _timelineViewStart) = TimelineViewportMath.ZoomAtPixel(
+                _timelineZoom,
+                _timelineViewStart,
+                _videoInfo.TotalFrames,
+                TimelineContainer.ActualWidth,
+                HandleWidth,
+                pos.X,
+                e.Delta);
+            UpdateTimelineVisuals();
+            e.Handled = true;
+            return;
+        }
+
+        if (_timelineZoom > 1.001)
+        {
+            _timelineViewStart = TimelineViewportMath.PanByWheel(
+                _timelineZoom, _timelineViewStart, _videoInfo.TotalFrames, e.Delta);
+            UpdateTimelineVisuals();
+            e.Handled = true;
+        }
+    }
+
+    private void TimelineContainer_MouseDown(object sender, MouseButtonEventArgs e)
+    {
+        if (e.ChangedButton == MouseButton.Middle && _isTrimMode && _timelineZoom > 1.001 && _videoInfo != null)
+        {
+            _isPanningTimeline = true;
+            _panLastX = e.GetPosition(TimelineContainer).X;
+            TimelineContainer.CaptureMouse();
+            e.Handled = true;
+        }
+    }
+
+    private void TimelineContainer_MouseUp(object sender, MouseButtonEventArgs e)
+    {
+        if (e.ChangedButton == MouseButton.Middle && _isPanningTimeline)
+        {
+            _isPanningTimeline = false;
+            TimelineContainer.ReleaseMouseCapture();
+            e.Handled = true;
+        }
+    }
 
     private async void TimelineContainer_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
     {
@@ -779,15 +1102,29 @@ public partial class MainWindow : Window
         {
             double lx = FrameToX(_trimStartFrame);
             double rx = FrameToX(_trimEndFrame);
-            if (pos.X >= lx - HandleWidth - 6 && pos.X <= lx + 4)
+            bool hitLeft = LeftHandle.Visibility == Visibility.Visible && pos.X >= lx - HandleWidth - 6 && pos.X <= lx + 4;
+            bool hitRight = RightHandle.Visibility == Visibility.Visible && pos.X >= rx - 4 && pos.X <= rx + HandleWidth + 6;
+
+            if (hitLeft && hitRight)
+            {
+                // Disambiguate when handles are very close together
+                double distLeft = Math.Abs(pos.X - (lx - HandleWidth / 2.0));
+                double distRight = Math.Abs(pos.X - (rx + HandleWidth / 2.0));
+                hitLeft = distLeft <= distRight;
+                hitRight = !hitLeft;
+            }
+
+            if (hitLeft)
             {
                 _dragMode = TimelineDragMode.LeftHandle;
+                _isPreviewingHandle = true;
                 TimelineContainer.CaptureMouse();
                 return;
             }
-            if (pos.X >= rx - 4 && pos.X <= rx + HandleWidth + 6)
+            if (hitRight)
             {
                 _dragMode = TimelineDragMode.RightHandle;
+                _isPreviewingHandle = true;
                 TimelineContainer.CaptureMouse();
                 return;
             }
@@ -795,39 +1132,153 @@ public partial class MainWindow : Window
 
         _dragMode = TimelineDragMode.Playhead;
         TimelineContainer.CaptureMouse();
-        await ShowExactFrameAsync(XToFrame(pos.X));
+        int targetFrame = TimelineViewportMath.ClampPlayheadFrame(
+            XToFrame(pos.X), _isTrimMode, _trimStartFrame, _trimEndFrame, _videoInfo.TotalFrames);
+        await ShowExactFrameAsync(targetFrame);
     }
 
     private async void TimelineContainer_MouseMove(object sender, MouseEventArgs e)
     {
-        if (_dragMode == TimelineDragMode.None || _videoInfo == null) return;
-        int f = XToFrame(e.GetPosition(TimelineContainer).X);
+        if (_videoInfo == null) return;
+
+        var pos = e.GetPosition(TimelineContainer);
+
+        if (_isPanningTimeline)
+        {
+            double dx = pos.X - _panLastX;
+            _panLastX = pos.X;
+            _timelineViewStart = TimelineViewportMath.PanByPixels(
+                _timelineZoom, _timelineViewStart, _videoInfo.TotalFrames, TimelineContainer.ActualWidth, HandleWidth, dx);
+            UpdateTimelineVisuals();
+            return;
+        }
+
+        if (_dragMode == TimelineDragMode.None) return;
+
+        // Edge auto-pan when dragging handles or playhead while zoomed in
+        if (_isTrimMode && _timelineZoom > 1.001)
+        {
+            double w = TimelineContainer.ActualWidth;
+            double span = 1.0 / _timelineZoom;
+            if (pos.X < HandleWidth + 8)
+            {
+                _timelineViewStart = Math.Clamp(_timelineViewStart - span * 0.03, 0.0, Math.Max(0.0, 1.0 - span));
+            }
+            else if (pos.X > w - HandleWidth - 8)
+            {
+                _timelineViewStart = Math.Clamp(_timelineViewStart + span * 0.03, 0.0, Math.Max(0.0, 1.0 - span));
+            }
+        }
+
+        int f = XToFrame(pos.X);
 
         if (_dragMode == TimelineDragMode.LeftHandle)
         {
-            _trimStartFrame = Math.Clamp(f, 0, Math.Max(0, _trimEndFrame - 1));
+            var (newStart, newPlayhead) = TimelineViewportMath.ApplyTrimStartChange(
+                f, _trimEndFrame, _currentFrame, _videoInfo.TotalFrames);
+            _trimStartFrame = newStart;
+            _currentFrame = newPlayhead;
+            UpdateHudAndCounters();
+            UpdateTimelineVisuals();
             UpdateExportEstimate();
-            await ShowExactFrameAsync(_trimStartFrame);
+            await PreviewFrameWithoutMovingPlayheadAsync(_trimStartFrame);
         }
         else if (_dragMode == TimelineDragMode.RightHandle)
         {
-            _trimEndFrame = Math.Clamp(f, Math.Min(_trimStartFrame + 1, _videoInfo.TotalFrames - 1), _videoInfo.TotalFrames - 1);
+            var (newEnd, newPlayhead) = TimelineViewportMath.ApplyTrimEndChange(
+                f, _trimStartFrame, _currentFrame, _videoInfo.TotalFrames);
+            _trimEndFrame = newEnd;
+            _currentFrame = newPlayhead;
+            UpdateHudAndCounters();
+            UpdateTimelineVisuals();
             UpdateExportEstimate();
-            await ShowExactFrameAsync(_trimEndFrame);
+            await PreviewFrameWithoutMovingPlayheadAsync(_trimEndFrame);
         }
         else
         {
-            await ShowExactFrameAsync(f);
+            int targetFrame = TimelineViewportMath.ClampPlayheadFrame(
+                f, _isTrimMode, _trimStartFrame, _trimEndFrame, _videoInfo.TotalFrames);
+            await ShowExactFrameAsync(targetFrame);
         }
     }
 
-    private void TimelineContainer_MouseLeftButtonUp(object sender, MouseButtonEventArgs e)
+    private async void TimelineContainer_MouseLeftButtonUp(object sender, MouseButtonEventArgs e)
     {
         if (_dragMode != TimelineDragMode.None)
         {
+            bool wasHandle = _isPreviewingHandle;
             _dragMode = TimelineDragMode.None;
+            _isPreviewingHandle = false;
             TimelineContainer.ReleaseMouseCapture();
+
+            if (wasHandle && _videoInfo != null)
+            {
+                // Restore preview frame to the stationary playhead without moving playhead
+                await ShowExactFrameAsync(_currentFrame);
+            }
         }
+    }
+
+    private void ZoomResetBtn_Click(object sender, RoutedEventArgs e)
+    {
+        ResetTimelineZoom();
+        UpdateTimelineVisuals();
+    }
+
+    private void ZoomOverviewTrack_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+    {
+        if (!_isTrimMode || _timelineZoom <= 1.001 || _videoInfo == null) return;
+        double ovW = ZoomOverviewTrack.ActualWidth;
+        if (ovW <= 10) return;
+
+        double x = e.GetPosition(ZoomOverviewTrack).X;
+        double thumbLeft = Canvas.GetLeft(ZoomViewportThumb);
+        if (double.IsNaN(thumbLeft)) thumbLeft = 0;
+        double thumbW = double.IsNaN(ZoomViewportThumb.Width) ? 18 : ZoomViewportThumb.Width;
+
+        if (x >= thumbLeft && x <= thumbLeft + thumbW)
+        {
+            _zoomThumbDragOffset = x - thumbLeft;
+        }
+        else
+        {
+            _zoomThumbDragOffset = thumbW / 2.0;
+            UpdateViewStartFromOverviewX(x - _zoomThumbDragOffset, ovW, thumbW);
+        }
+
+        _isDraggingZoomThumb = true;
+        ZoomOverviewTrack.CaptureMouse();
+        e.Handled = true;
+    }
+
+    private void ZoomOverviewTrack_MouseMove(object sender, MouseEventArgs e)
+    {
+        if (!_isDraggingZoomThumb || _videoInfo == null) return;
+        double ovW = ZoomOverviewTrack.ActualWidth;
+        if (ovW <= 10) return;
+
+        double x = e.GetPosition(ZoomOverviewTrack).X;
+        UpdateViewStartFromOverviewX(x - _zoomThumbDragOffset, ovW, ZoomViewportThumb.Width);
+    }
+
+    private void ZoomOverviewTrack_MouseLeftButtonUp(object sender, MouseButtonEventArgs e)
+    {
+        if (_isDraggingZoomThumb)
+        {
+            _isDraggingZoomThumb = false;
+            ZoomOverviewTrack.ReleaseMouseCapture();
+            e.Handled = true;
+        }
+    }
+
+    private void UpdateViewStartFromOverviewX(double desiredThumbLeft, double ovW, double thumbW)
+    {
+        if (_videoInfo == null || _timelineZoom <= 1.001) return;
+        double span = 1.0 / _timelineZoom;
+        double maxLeft = Math.Max(1.0, ovW - thumbW);
+        double frac = Math.Clamp(desiredThumbLeft / maxLeft, 0.0, 1.0);
+        _timelineViewStart = frac * Math.Max(0.0, 1.0 - span);
+        UpdateTimelineVisuals();
     }
 
     // ==================== SPEED & MAX FILE SIZE ====================
@@ -1017,6 +1468,14 @@ public partial class MainWindow : Window
         if (srcInfo == null) return new ExportResult(false, "", 0, "尚未載入影片");
         StopPlaybackInternal();
 
+        bool overwritingOpenFile =
+            (!string.IsNullOrEmpty(_currentVideoPath) && string.Equals(Path.GetFullPath(_currentVideoPath), Path.GetFullPath(outputPath), StringComparison.OrdinalIgnoreCase)) ||
+            (!string.IsNullOrEmpty(_originalVideoPath) && string.Equals(Path.GetFullPath(_originalVideoPath), Path.GetFullPath(outputPath), StringComparison.OrdinalIgnoreCase));
+        if (overwritingOpenFile)
+        {
+            CloseVideoPlayerInternal();
+        }
+
         double startSec = srcInfo.FrameToTime(_trimStartFrame);
         double endSec = Math.Min(srcInfo.DurationSeconds, (_trimEndFrame + 1) / srcInfo.Fps);
         if (endSec <= startSec) endSec = Math.Min(srcInfo.DurationSeconds, startSec + srcInfo.FrameDurationMs / 1000.0);
@@ -1061,6 +1520,29 @@ public partial class MainWindow : Window
             ExportOverlay.Visibility = Visibility.Collapsed;
             _exportCts?.Dispose();
             _exportCts = null;
+        }
+
+        if (overwritingOpenFile && res.Success && File.Exists(outputPath))
+        {
+            CleanupProxyFile();
+            try
+            {
+                var updatedInfo = await FrameCacheService.ProbeAsync(outputPath);
+                if (string.Equals(Path.GetFullPath(_originalVideoPath), Path.GetFullPath(outputPath), StringComparison.OrdinalIgnoreCase))
+                {
+                    _originalVideoInfo = updatedInfo;
+                    _lastAppliedStartFrame = 0;
+                    _lastAppliedEndFrame = Math.Max(0, updatedInfo.TotalFrames - 1);
+                    _trimStartFrame = 0;
+                    _trimEndFrame = _lastAppliedEndFrame;
+                }
+                await LoadVideoIntoPlayerAsync(outputPath, updatedInfo, initialFrame: 0, loadFilmstrip: _isTrimMode);
+            }
+            catch { }
+        }
+        else if (overwritingOpenFile && !string.IsNullOrEmpty(_currentVideoPath) && File.Exists(_currentVideoPath))
+        {
+            AssignVideoPlayerSource(GetActiveMediaElementPath(_currentVideoPath));
         }
 
         if (!res.Success && res.Message != "已取消匯出")
@@ -1275,7 +1757,7 @@ public partial class MainWindow : Window
         var dlg = new OpenFileDialog
         {
             Title = "開啟影片或圖片檔案",
-            Filter = "影片與圖片 (*.mp4;*.mkv;*.mov;*.webm;*.png;*.jpg;*.jpeg;*.bmp)|*.mp4;*.mkv;*.mov;*.webm;*.png;*.jpg;*.jpeg;*.bmp|所有檔案 (*.*)|*.*",
+            Filter = "影片與圖片 (*.mp4;*.mkv;*.mov;*.webm;*.avi;*.png;*.jpg;*.jpeg;*.bmp)|*.mp4;*.mkv;*.mov;*.webm;*.avi;*.png;*.jpg;*.jpeg;*.bmp|所有檔案 (*.*)|*.*",
             InitialDirectory = Directory.Exists(SettingsService.Current.LastOpenFolder)
                 ? SettingsService.Current.LastOpenFolder
                 : SettingsService.Current.AutoSaveFolder
@@ -1314,7 +1796,15 @@ public partial class MainWindow : Window
         }
     }
 
-    private void SaveAsBtn_Click(object sender, RoutedEventArgs e) => SaveCurrentMediaInteractive();
+    private async void SaveAsBtn_Click(object sender, RoutedEventArgs e)
+    {
+        if (_isTrimMode && _videoInfo != null)
+        {
+            await ExportSaveAsInteractiveAsync();
+            return;
+        }
+        SaveCurrentMediaInteractive();
+    }
 
     private bool SaveCurrentMediaInteractive()
     {
@@ -1628,6 +2118,7 @@ public partial class MainWindow : Window
         if (ctrl && e.Key == Key.N) { e.Handled = true; NewRecordBtn_Click(this, new RoutedEventArgs()); return; }
         if (ctrl && e.Key == Key.O) { e.Handled = true; OpenFileBtn_Click(this, new RoutedEventArgs()); return; }
         if (ctrl && e.Key == Key.S) { e.Handled = true; SaveAsBtn_Click(this, new RoutedEventArgs()); return; }
+        if (ctrl && (e.Key == Key.D0 || e.Key == Key.NumPad0) && _isTrimMode) { e.Handled = true; ResetTimelineZoom(); UpdateTimelineVisuals(); return; }
         if (ctrl && e.Key == Key.C) { e.Handled = true; CopyBtn_Click(this, new RoutedEventArgs()); return; }
         if (ctrl && e.Key == Key.Z && _isShowingScreenshot) { e.Handled = true; UndoInkBtn_Click(this, new RoutedEventArgs()); return; }
         if (ctrl && e.Key == Key.Y && _isShowingScreenshot) { e.Handled = true; RedoInkBtn_Click(this, new RoutedEventArgs()); return; }
@@ -1689,7 +2180,8 @@ public partial class MainWindow : Window
 
     public void DisposeResources()
     {
-        StopPlaybackInternal();
+        CloseVideoPlayerInternal();
+        CleanupProxyFile();
         try { _frameLoadCts?.Cancel(); _frameLoadCts?.Dispose(); } catch { }
         try { _filmstripCts?.Cancel(); _filmstripCts?.Dispose(); } catch { }
         try { _exportCts?.Cancel(); _exportCts?.Dispose(); } catch { }

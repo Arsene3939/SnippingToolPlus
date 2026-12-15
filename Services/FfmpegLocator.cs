@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.IO;
+using System.Text;
 
 namespace SnippingToolPlus.Services;
 
@@ -82,9 +83,16 @@ public static class FfmpegLocator
             RedirectStandardOutput = true,
             RedirectStandardError = true,
         };
+        var stdoutSb = new StringBuilder();
+        p.OutputDataReceived += (_, e) => { if (e.Data != null) stdoutSb.AppendLine(e.Data); };
+        p.ErrorDataReceived += (_, _) => { };
         p.Start();
-        var stdout = p.StandardOutput.ReadToEnd();
-        p.WaitForExit(4000);
-        return stdout;
+        p.BeginOutputReadLine();
+        p.BeginErrorReadLine();
+        if (!p.WaitForExit(4000))
+        {
+            try { p.Kill(entireProcessTree: true); } catch { }
+        }
+        return stdoutSb.ToString();
     }
 }
