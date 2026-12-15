@@ -517,6 +517,7 @@ public partial class CaptureOverlayWindow : Window
                     _updatingUi = true;
                     OverlayModeComboBox.SelectedItem = ModeChoiceRect;
                     _updatingUi = false;
+                    RootGrid.Cursor = Cursors.Cross;
                     UpdateSelectionVisuals();
                 }
             }
