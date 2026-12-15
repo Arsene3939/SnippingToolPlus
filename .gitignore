@@ -17,3 +17,6 @@ tools/*.dll
 # OS files
 Thumbs.db
 Desktop.ini
+
+approve-merge-release.bat
+pull-pr-and-run.bat

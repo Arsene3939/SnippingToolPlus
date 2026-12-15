@@ -26,14 +26,14 @@
 - **編譯／執行環境**：[.NET 8 SDK](https://dotnet.microsoft.com/download/dotnet/8.0)（x64）
 - **媒體處理引擎**：[FFmpeg](https://ffmpeg.org/)（需包含 `ffmpeg.exe` 與 `ffprobe.exe`，放入系統 `PATH` 或執行檔同目錄的 `tools\` 資料夾內）
 
-### 快速安裝相依性（PowerShell）
+### 快速安裝相依性（命令提示字元 / PowerShell）
 
-```powershell
+```bat
 winget install Microsoft.DotNet.SDK.8
 winget install Gyan.FFmpeg
 ```
 
-> 安裝完成後請**重新開啟一個新的 PowerShell 視窗**，讓 `dotnet` 與 `ffmpeg` 的 `PATH` 環境變數生效。
+> 安裝完成後請**重新開啟一個新的終端機視窗**，讓 `dotnet` 與 `ffmpeg` 的 `PATH` 環境變數生效。
 
 ---
 
@@ -41,13 +41,15 @@ winget install Gyan.FFmpeg
 
 ### 方式一：一鍵編譯並安裝（推薦）
 
-```powershell
+```bat
 git clone https://github.com/Arsene3939/SnippingToolPlus.git
 cd SnippingToolPlus
-powershell -ExecutionPolicy Bypass -File .\install.ps1
+install.bat
 ```
 
-`install.ps1` 會自動完成：
+（或直接雙擊資料夾內的 `install.bat` 執行。）
+
+`install.bat` 會自動完成：
 1. 檢查 `.NET 8 SDK` 與 `FFmpeg`
 2. 編譯 Release 執行檔
 3. 建立開始功能表捷徑「**剪取工具 Plus**」
