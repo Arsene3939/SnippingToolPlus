@@ -21,6 +21,8 @@ public partial class App : Application
     private Forms.NotifyIcon? _trayIcon;
     private Forms.ToolStripItem? _trayCaptureMenuItem;
     private MainWindow? _mainWindow;
+    private ScreenRecorderService? _activeRecorder;
+    private RecordingBarWindow? _activeRecordingBar;
     private bool _isCapturingOrRecording;
 
     protected override void OnStartup(StartupEventArgs e)
@@ -52,10 +54,18 @@ public partial class App : Application
         }
 
         SettingsService.Load();
-        FfmpegLocator.Initialize();
+        _ = Task.Run(() => FfmpegLocator.Initialize());
+        _ = Task.Run(() => SettingsService.CleanupOldTempRecordings());
 
-        // Sync Windows auto-start registration with user preference
-        if (SettingsService.Current.StartWithWindows && !SettingsService.IsAutoStartRegistered())
+        // Sync Windows auto-start registration with user preference.
+        // On first launch (settings.json just created), respect an explicit -NoAutoStart installation
+        // where the Run registry entry was intentionally omitted.
+        if (SettingsService.WasCreatedOnLoad && !SettingsService.IsAutoStartRegistered())
+        {
+            SettingsService.Current.StartWithWindows = false;
+            SettingsService.Save();
+        }
+        else if (SettingsService.Current.StartWithWindows && !SettingsService.IsAutoStartRegistered())
         {
             SettingsService.SetAutoStart(true);
         }
@@ -107,7 +117,11 @@ public partial class App : Application
                         Dispatcher.Invoke(ShowMainWindow);
                 }
                 catch (OperationCanceledException) { break; }
-                catch { await Task.Delay(100, ct); }
+                catch
+                {
+                    try { await Task.Delay(100, ct); }
+                    catch (OperationCanceledException) { break; }
+                }
             }
         }, ct);
     }
@@ -143,55 +157,64 @@ public partial class App : Application
     public async void StartNewCaptureFlow()
     {
         if (_isCapturingOrRecording) return;
-
-        // Match native Snipping Tool: if MainWindow is currently open with unsaved edits, confirm before overwriting!
-        bool mainWasVisible = _mainWindow?.IsVisible == true;
-        if (mainWasVisible && _mainWindow != null && _mainWindow.HasActiveUnsavedChanges())
-        {
-            bool proceed = await _mainWindow.ConfirmUnsavedChangesAsync();
-            if (!proceed) return;
-        }
-
         _isCapturingOrRecording = true;
 
-        if (mainWasVisible)
+        bool mainWasVisible = _mainWindow?.IsVisible == true;
+        bool handedOffToRecording = false;
+        try
         {
-            _mainWindow!.Hide();
-            await Task.Delay(120); // let MainWindow vanish before freezing screen
-        }
+            // Match native Snipping Tool: if MainWindow is currently open with unsaved edits, confirm before overwriting!
+            if (mainWasVisible && _mainWindow != null && _mainWindow.HasActiveUnsavedChanges())
+            {
+                bool proceed = await _mainWindow.ConfirmUnsavedChangesAsync();
+                if (!proceed) return;
+            }
 
-        var (frozenBmp, bounds) = ScreenshotService.CaptureVirtualScreen();
-        var overlay = new CaptureOverlayWindow(frozenBmp, bounds);
-        bool? ok = overlay.ShowDialog();
-
-        if (ok != true)
-        {
-            _isCapturingOrRecording = false;
             if (mainWasVisible)
             {
-                _mainWindow!.SyncSettingsUi();
-                _mainWindow.Show();
-                _mainWindow.Activate();
+                _mainWindow!.Hide();
+                await Task.Delay(120); // let MainWindow vanish before freezing screen
             }
-            return;
-        }
 
-        // Branch 1: Screenshot captured!
-        if (overlay.CapturedScreenshot != null)
+            var (frozenBmp, bounds) = ScreenshotService.CaptureVirtualScreen();
+            var overlay = new CaptureOverlayWindow(frozenBmp, bounds);
+            bool? ok = overlay.ShowDialog();
+
+            if (ok != true)
+            {
+                if (mainWasVisible)
+                {
+                    _mainWindow!.SyncSettingsUi();
+                    _mainWindow.Show();
+                    _mainWindow.Activate();
+                }
+                return;
+            }
+
+            // Branch 1: Screenshot captured!
+            if (overlay.CapturedScreenshot != null)
+            {
+                HandleScreenshotCompleted(overlay.CapturedScreenshot, overlay.ScreenshotAction, mainWasVisible);
+                return;
+            }
+
+            // Branch 2: Video recording confirmed!
+            if (overlay.ResultConfig != null)
+            {
+                handedOffToRecording = true;
+                _ = BeginRecordingAsync(overlay.ResultConfig, overlay.ToolbarScreenDipPos, mainWasVisible);
+            }
+        }
+        catch (Exception ex)
         {
-            _isCapturingOrRecording = false;
-            HandleScreenshotCompleted(overlay.CapturedScreenshot, overlay.ScreenshotAction, mainWasVisible);
-            return;
+            if (mainWasVisible) ShowMainWindow();
+            MessageBox.Show($"無法完成擷取流程：{ex.Message}", "剪取工具 Plus", MessageBoxButton.OK, MessageBoxImage.Warning);
         }
-
-        // Branch 2: Video recording confirmed!
-        if (overlay.ResultConfig != null)
+        finally
         {
-            _ = BeginRecordingAsync(overlay.ResultConfig, overlay.ToolbarScreenDipPos, mainWasVisible);
-            return;
+            if (!handedOffToRecording)
+                _isCapturingOrRecording = false;
         }
-
-        _isCapturingOrRecording = false;
     }
 
     private void HandleScreenshotCompleted(System.Windows.Media.Imaging.BitmapSource bmp, ScreenshotCompletionAction action, bool mainWasVisible)
@@ -252,51 +275,69 @@ public partial class App : Application
 
     private async Task BeginRecordingAsync(RecordingConfig config, System.Windows.Point anchorPos, bool mainWasVisible)
     {
-        var recorder = new ScreenRecorderService();
-        var border = new RecordingBorderWindow(config.X, config.Y, config.Width, config.Height);
-        border.Show();
-
+        ScreenRecorderService? recorder = null;
+        RecordingBorderWindow? border = null;
         try
         {
+            recorder = new ScreenRecorderService();
+            _activeRecorder = recorder;
+            border = new RecordingBorderWindow(config.X, config.Y, config.Width, config.Height);
+            border.Show();
+
             await recorder.StartAsync(config);
+
+            var activeRecorder = recorder;
+            var bar = new RecordingBarWindow(activeRecorder, config, border, anchorPos);
+            _activeRecordingBar = bar;
+            bar.RecordingStopped += async videoPath =>
+            {
+                try
+                {
+                    if (ReferenceEquals(_activeRecordingBar, bar)) _activeRecordingBar = null;
+                    if (ReferenceEquals(_activeRecorder, activeRecorder)) _activeRecorder = null;
+                    activeRecorder.Dispose();
+                    _isCapturingOrRecording = false;
+                    ShowMainWindow();
+                    if (!string.IsNullOrEmpty(videoPath) && _mainWindow != null)
+                    {
+                        await _mainWindow.LoadRecordedVideoAsync(videoPath, isFreshRecording: true);
+                    }
+                    else
+                    {
+                        MessageBox.Show(
+                            $"錄影結束但未能產生最終影片檔案。若為多段合併失敗，原始分段已保留於：{SettingsService.TempRecordingsDir}",
+                            "剪取工具 Plus",
+                            MessageBoxButton.OK,
+                            MessageBoxImage.Warning);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    _isCapturingOrRecording = false;
+                    MessageBox.Show($"載入錄影檔案失敗：{ex.Message}", "剪取工具 Plus", MessageBoxButton.OK, MessageBoxImage.Warning);
+                }
+            };
+            bar.RecordingDiscarded += () =>
+            {
+                if (ReferenceEquals(_activeRecordingBar, bar)) _activeRecordingBar = null;
+                if (ReferenceEquals(_activeRecorder, activeRecorder)) _activeRecorder = null;
+                activeRecorder.Dispose();
+                _isCapturingOrRecording = false;
+                // Match native Snipping Tool: if invoked from background via hotkey, stay quietly in background on discard
+                if (mainWasVisible) ShowMainWindow();
+            };
+            bar.Show();
         }
         catch (Exception ex)
         {
-            border.Close();
-            recorder.Dispose();
+            if (ReferenceEquals(_activeRecorder, recorder)) _activeRecorder = null;
+            _activeRecordingBar = null;
+            try { border?.Close(); } catch { }
+            try { recorder?.Dispose(); } catch { }
             _isCapturingOrRecording = false;
             MessageBox.Show($"無法啟動錄影：{ex.Message}", "剪取工具 Plus", MessageBoxButton.OK, MessageBoxImage.Error);
             if (mainWasVisible) ShowMainWindow();
-            return;
         }
-
-        var bar = new RecordingBarWindow(recorder, config, border, anchorPos);
-        bar.RecordingStopped += async videoPath =>
-        {
-            try
-            {
-                recorder.Dispose();
-                _isCapturingOrRecording = false;
-                ShowMainWindow();
-                if (!string.IsNullOrEmpty(videoPath) && _mainWindow != null)
-                {
-                    await _mainWindow.LoadRecordedVideoAsync(videoPath, isFreshRecording: true);
-                }
-            }
-            catch (Exception ex)
-            {
-                _isCapturingOrRecording = false;
-                MessageBox.Show($"載入錄影檔案失敗：{ex.Message}", "剪取工具 Plus", MessageBoxButton.OK, MessageBoxImage.Warning);
-            }
-        };
-        bar.RecordingDiscarded += () =>
-        {
-            recorder.Dispose();
-            _isCapturingOrRecording = false;
-            // Match native Snipping Tool: if invoked from background via hotkey, stay quietly in background on discard
-            if (mainWasVisible) ShowMainWindow();
-        };
-        bar.Show();
     }
 
     public void ShowMainWindow()
@@ -352,12 +393,32 @@ public partial class App : Application
     public void ExitApplication()
     {
         try { _ipcCts?.Cancel(); } catch { }
+        var activeBar = _activeRecordingBar;
+        var activeRec = _activeRecorder;
+        _activeRecordingBar = null;
+        _activeRecorder = null;
+        if (activeBar != null)
+        {
+            try { activeBar.ForceCloseForShutdown(); } catch { }
+        }
+        if (activeRec != null)
+        {
+            try { activeRec.Dispose(); } catch { }
+        }
+        _isCapturingOrRecording = false;
         _mainWindow?.DisposeResources();
         _hotkey?.Dispose();
         if (_trayIcon != null)
         {
             _trayIcon.Visible = false;
+            var menu = _trayIcon.ContextMenuStrip;
+            var icon = _trayIcon.Icon;
+            _trayIcon.ContextMenuStrip = null;
+            _trayIcon.Icon = null;
             _trayIcon.Dispose();
+            menu?.Dispose();
+            icon?.Dispose();
+            _trayCaptureMenuItem = null;
             _trayIcon = null;
         }
         try { _singleInstanceMutex?.ReleaseMutex(); _singleInstanceMutex?.Dispose(); } catch { }

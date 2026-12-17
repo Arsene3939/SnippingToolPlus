@@ -12,6 +12,10 @@ public partial class RecordingBarWindow : Window
     private readonly RecordingBorderWindow _borderWindow;
     private readonly DispatcherTimer _timer;
     private readonly Point? _anchorDipPos;
+    private bool _isTransitioning;
+    private bool _isFinishing;
+    private bool _allowClose;
+    private bool _pendingStopAfterTransition;
 
     public event Action<string?>? RecordingStopped;
     public event Action? RecordingDiscarded;
@@ -78,7 +82,11 @@ public partial class RecordingBarWindow : Window
 
     private async void PauseResumeBtn_Click(object sender, RoutedEventArgs e)
     {
+        if (_isFinishing || _isTransitioning) return;
+        _isTransitioning = true;
         PauseResumeBtn.IsEnabled = false;
+        StopBtn.IsEnabled = false;
+        DiscardBtn.IsEnabled = false;
         try
         {
             if (_recorder.IsPaused)
@@ -96,32 +104,111 @@ public partial class RecordingBarWindow : Window
                 _borderWindow.SetPausedVisual(true);
             }
         }
+        catch (Exception ex)
+        {
+            MessageBox.Show($"切換錄影狀態失敗：{ex.Message}", "剪取工具 Plus", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
         finally
         {
-            PauseResumeBtn.IsEnabled = true;
+            _isTransitioning = false;
+            if (_pendingStopAfterTransition)
+            {
+                _pendingStopAfterTransition = false;
+                _ = Dispatcher.BeginInvoke(() => StopBtn_Click(this, new RoutedEventArgs()));
+            }
+            else if (!_isFinishing)
+            {
+                PauseResumeBtn.IsEnabled = true;
+                StopBtn.IsEnabled = true;
+                DiscardBtn.IsEnabled = true;
+            }
         }
+    }
+
+    public void ForceCloseForShutdown()
+    {
+        _isFinishing = true;
+        _pendingStopAfterTransition = false;
+        _allowClose = true;
+        _timer.Stop();
+        try { _borderWindow.Close(); } catch { }
+        try { Close(); } catch { }
+    }
+
+    protected override void OnClosing(System.ComponentModel.CancelEventArgs e)
+    {
+        // Intercept Alt+F4 or external close until Stop/Discard finishes cleanly
+        if (!_allowClose)
+        {
+            e.Cancel = true;
+            if (!_isFinishing)
+            {
+                if (_isTransitioning)
+                    _pendingStopAfterTransition = true;
+                else
+                    _ = Dispatcher.BeginInvoke(() => StopBtn_Click(this, new RoutedEventArgs()));
+            }
+            return;
+        }
+        base.OnClosing(e);
     }
 
     private async void StopBtn_Click(object sender, RoutedEventArgs e)
     {
+        if (_isFinishing) return;
+        if (_isTransitioning)
+        {
+            _pendingStopAfterTransition = true;
+            return;
+        }
+        _isFinishing = true;
         StopBtn.IsEnabled = false;
         PauseResumeBtn.IsEnabled = false;
         DiscardBtn.IsEnabled = false;
         _timer.Stop();
 
-        var path = await _recorder.StopAsync();
-        _borderWindow.Close();
-        Close();
-        RecordingStopped?.Invoke(path);
+        string? path = null;
+        try
+        {
+            path = await _recorder.StopAsync();
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show($"停止錄影時發生錯誤：{ex.Message}", "剪取工具 Plus", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+        finally
+        {
+            _allowClose = true;
+            try { _borderWindow.Close(); } catch { }
+            try { Close(); } catch { }
+            RecordingStopped?.Invoke(path);
+        }
     }
 
     private async void DiscardBtn_Click(object sender, RoutedEventArgs e)
     {
+        if (_isFinishing || _isTransitioning) return;
+        _isFinishing = true;
+        StopBtn.IsEnabled = false;
+        PauseResumeBtn.IsEnabled = false;
+        DiscardBtn.IsEnabled = false;
         _timer.Stop();
-        await _recorder.DiscardAsync();
-        _borderWindow.Close();
-        Close();
-        RecordingDiscarded?.Invoke();
+
+        try
+        {
+            await _recorder.DiscardAsync();
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show($"捨棄錄影時發生錯誤：{ex.Message}", "剪取工具 Plus", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+        finally
+        {
+            _allowClose = true;
+            try { _borderWindow.Close(); } catch { }
+            try { Close(); } catch { }
+            RecordingDiscarded?.Invoke();
+        }
     }
 
     private void MicToggle_Click(object sender, RoutedEventArgs e)

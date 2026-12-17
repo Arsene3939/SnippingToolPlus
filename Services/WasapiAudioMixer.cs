@@ -19,6 +19,7 @@ public sealed class WasapiAudioMixer : IDisposable
     private const int FramesPerChunk = SampleRate * ChunkMs / 1000; // 480
     private const int FloatsPerChunk = FramesPerChunk * Channels;   // 960
     private const int BytesPerChunk = FloatsPerChunk * 4;           // 3840
+    private const int MaxQueuedChunks = 500;                        // ~5s upper bound to prevent unbounded memory growth
 
     public string OutputWavPath { get; }
 
@@ -28,6 +29,7 @@ public sealed class WasapiAudioMixer : IDisposable
     private readonly bool _enableSystem;
     private readonly bool _enableMic;
     private readonly CancellationTokenSource _cts = new();
+    private int _disposed;
     private Thread? _sysThread;
     private Thread? _micThread;
     private Thread? _mixThread;
@@ -52,9 +54,12 @@ public sealed class WasapiAudioMixer : IDisposable
 
     public void Start()
     {
+        // Capture token value upfront so background threads never touch _cts after Dispose()
+        var token = _cts.Token;
+
         if (_enableSystem)
         {
-            _sysThread = new Thread(() => CaptureLoop(isLoopback: true, _sysQueue, _cts.Token))
+            _sysThread = new Thread(() => CaptureLoop(isLoopback: true, _sysQueue, token))
             {
                 IsBackground = true,
                 Name = "WASAPI-Loopback"
@@ -65,7 +70,7 @@ public sealed class WasapiAudioMixer : IDisposable
 
         if (_enableMic)
         {
-            _micThread = new Thread(() => CaptureLoop(isLoopback: false, _micQueue, _cts.Token))
+            _micThread = new Thread(() => CaptureLoop(isLoopback: false, _micQueue, token))
             {
                 IsBackground = true,
                 Name = "WASAPI-Mic"
@@ -74,7 +79,7 @@ public sealed class WasapiAudioMixer : IDisposable
             _micThread.Start();
         }
 
-        _mixThread = new Thread(() => MixToWavLoop(_cts.Token))
+        _mixThread = new Thread(() => MixToWavLoop(token))
         {
             IsBackground = true,
             Name = "WASAPI-Mixer"
@@ -82,15 +87,25 @@ public sealed class WasapiAudioMixer : IDisposable
         _mixThread.Start();
     }
 
-    public void Stop()
+    public bool Stop()
     {
         try { _cts.Cancel(); } catch { }
-        try { _mixThread?.Join(1200); } catch { }
-        try { _sysThread?.Join(600); } catch { }
-        try { _micThread?.Join(600); } catch { }
+        bool allExited = true;
+        try { if (_mixThread != null && !_mixThread.Join(3000)) allExited = false; } catch { allExited = false; }
+        try { if (_sysThread != null && !_sysThread.Join(800)) allExited = false; } catch { allExited = false; }
+        try { if (_micThread != null && !_micThread.Join(800)) allExited = false; } catch { allExited = false; }
+        return allExited;
     }
 
-    public void Dispose() => Stop();
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        bool allExited = Stop();
+        if (allExited)
+        {
+            try { _cts.Dispose(); } catch { }
+        }
+    }
 
     private void MixToWavLoop(CancellationToken ct)
     {
@@ -173,7 +188,11 @@ public sealed class WasapiAudioMixer : IDisposable
             WriteWavHeader(fs, (uint)Math.Min(uint.MaxValue - 44, dataBytesWritten));
             fs.Flush();
         }
-        catch { }
+        catch
+        {
+            // Notify capture loops to stop immediately if disk I/O fails
+            try { _cts.Cancel(); } catch { }
+        }
         finally
         {
             timeEndPeriod(1);
@@ -270,6 +289,7 @@ public sealed class WasapiAudioMixer : IDisposable
                         {
                             Marshal.Copy(dataPtr, chunk, 0, floatCount);
                         }
+                        while (queue.Count >= MaxQueuedChunks) queue.TryDequeue(out _);
                         queue.Enqueue(chunk);
                         capture.ReleaseBuffer(numFrames);
                         gotAny = true;

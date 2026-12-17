@@ -77,17 +77,13 @@ public static class VideoExportService
         double outDur = Math.Max(0.02, trimDur / speed);
         double safeFps = Math.Clamp(opt.TargetFps > 0 ? opt.TargetFps : 30.0, 1.0, 240.0);
 
-        var outDir = Path.GetDirectoryName(opt.OutputPath);
+        string fullOutputPath = Path.GetFullPath(opt.OutputPath);
+        var outDir = Path.GetDirectoryName(fullOutputPath);
         if (!string.IsNullOrEmpty(outDir)) Directory.CreateDirectory(outDir);
 
-        bool overwritingInput = string.Equals(
-            Path.GetFullPath(opt.InputPath),
-            Path.GetFullPath(opt.OutputPath),
-            StringComparison.OrdinalIgnoreCase);
-
-        string targetPath = overwritingInput
-            ? Path.Combine(outDir ?? SettingsService.TempRecordingsDir, $".tmp_export_{Guid.NewGuid():N}.mp4")
-            : opt.OutputPath;
+        string targetPath = Path.Combine(
+            string.IsNullOrEmpty(outDir) ? SettingsService.TempRecordingsDir : outDir,
+            $".tmp_export_{Guid.NewGuid():N}.mp4");
 
         try
         {
@@ -146,7 +142,7 @@ public static class VideoExportService
                 if (!ok || !File.Exists(targetPath))
                     return new ExportResult(false, opt.OutputPath, 0, $"匯出失敗：{err}");
 
-                FinalizeOutputFile(targetPath, opt.OutputPath, overwritingInput);
+                FinalizeOutputFile(targetPath, opt.OutputPath);
                 long bytes = new FileInfo(opt.OutputPath).Length;
                 return new ExportResult(true, opt.OutputPath, bytes, $"匯出完成 ({bytes / (1024.0 * 1024.0):F2} MB)");
             }
@@ -210,10 +206,12 @@ public static class VideoExportService
                     long outBytes = new FileInfo(targetPath).Length;
                     if (outBytes <= maxBytes || attempt == safetyMargins.Length - 1)
                     {
-                        FinalizeOutputFile(targetPath, opt.OutputPath, overwritingInput);
+                        FinalizeOutputFile(targetPath, opt.OutputPath);
                         progress?.Report((100, "完成"));
-                        return new ExportResult(true, opt.OutputPath, outBytes,
-                            $"匯出完成 ({outBytes / (1024.0 * 1024.0):F2} MB / 上限 {opt.MaxSizeMb:G} MB)");
+                        string msg = outBytes > maxBytes
+                            ? $"匯出完成 ({outBytes / (1024.0 * 1024.0):F2} MB) — 已達最低畫質碼率下限，仍超出設定上限 {opt.MaxSizeMb:G} MB，建議縮短片段或提高上限"
+                            : $"匯出完成 ({outBytes / (1024.0 * 1024.0):F2} MB / 上限 {opt.MaxSizeMb:G} MB)";
+                        return new ExportResult(true, opt.OutputPath, outBytes, msg);
                     }
                 }
                 finally
@@ -229,16 +227,15 @@ public static class VideoExportService
         }
         finally
         {
-            if (overwritingInput && File.Exists(targetPath))
+            if (File.Exists(targetPath))
             {
                 try { File.Delete(targetPath); } catch { }
             }
         }
     }
 
-    private static void FinalizeOutputFile(string targetPath, string finalOutputPath, bool overwritingInput)
+    private static void FinalizeOutputFile(string targetPath, string finalOutputPath)
     {
-        if (!overwritingInput) return;
         File.Move(targetPath, finalOutputPath, overwrite: true);
     }
 

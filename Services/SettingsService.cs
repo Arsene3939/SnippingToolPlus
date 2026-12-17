@@ -18,6 +18,7 @@ public static class SettingsService
     public static string TempRecordingsDir => Path.Combine(AppDataDir, "TempRecordings");
 
     public static AppSettings Current { get; private set; } = new();
+    public static bool WasCreatedOnLoad { get; private set; }
 
     public static AppSettings Load()
     {
@@ -26,6 +27,7 @@ public static class SettingsService
 
         if (File.Exists(SettingsFilePath))
         {
+            WasCreatedOnLoad = false;
             try
             {
                 var json = File.ReadAllText(SettingsFilePath, Encoding.UTF8);
@@ -38,6 +40,7 @@ public static class SettingsService
         }
         else
         {
+            WasCreatedOnLoad = true;
             Current = new AppSettings();
             EnsureDefaults(Current);
             TryMigrateFromSnippingTool(Current);
@@ -57,6 +60,68 @@ public static class SettingsService
             var tmpPath = SettingsFilePath + ".tmp";
             File.WriteAllText(tmpPath, json, Encoding.UTF8);
             File.Move(tmpPath, SettingsFilePath, overwrite: true);
+        }
+        catch { }
+    }
+
+    /// <summary>
+    /// Removes stale temporary recordings and intermediate scratch files from TempRecordingsDir
+    /// while preserving any explicitly protected paths or files currently locked by active sessions.
+    /// </summary>
+    public static void CleanupOldTempRecordings(TimeSpan? maxAge = null, params string?[] protectedPaths)
+    {
+        try
+        {
+            if (!Directory.Exists(TempRecordingsDir)) return;
+
+            var protectedSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var p in protectedPaths)
+            {
+                if (!string.IsNullOrWhiteSpace(p))
+                {
+                    try { protectedSet.Add(Path.GetFullPath(p)); } catch { }
+                }
+            }
+
+            var nowUtc = DateTime.UtcNow;
+            var mediaCutoff = maxAge ?? TimeSpan.FromHours(24);
+            var scratchCutoff = TimeSpan.FromHours(2);
+            if (mediaCutoff < scratchCutoff) scratchCutoff = mediaCutoff;
+
+            foreach (var file in Directory.EnumerateFiles(TempRecordingsDir))
+            {
+                try
+                {
+                    var fullPath = Path.GetFullPath(file);
+                    if (protectedSet.Contains(fullPath)) continue;
+
+                    var name = Path.GetFileName(file);
+                    TimeSpan cutoff;
+                    if (name.StartsWith(".tmp_", StringComparison.OrdinalIgnoreCase) ||
+                        name.StartsWith("concat_", StringComparison.OrdinalIgnoreCase) ||
+                        name.StartsWith("passlog_", StringComparison.OrdinalIgnoreCase))
+                    {
+                        cutoff = scratchCutoff;
+                    }
+                    else if (name.StartsWith("seg_", StringComparison.OrdinalIgnoreCase) ||
+                             name.StartsWith("Recording_", StringComparison.OrdinalIgnoreCase) ||
+                             name.StartsWith("Trimmed_", StringComparison.OrdinalIgnoreCase) ||
+                             name.StartsWith("preview_proxy_", StringComparison.OrdinalIgnoreCase))
+                    {
+                        cutoff = mediaCutoff;
+                    }
+                    else
+                    {
+                        continue;
+                    }
+
+                    if (nowUtc - File.GetLastWriteTimeUtc(file) >= cutoff)
+                    {
+                        File.Delete(file);
+                    }
+                }
+                catch { }
+            }
         }
         catch { }
     }
@@ -429,7 +494,7 @@ public static class SettingsService
         using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
         {
             data = new byte[fs.Length];
-            _ = fs.Read(data, 0, data.Length);
+            fs.ReadExactly(data);
         }
 
         int pos = 4096;

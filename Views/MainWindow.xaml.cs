@@ -2777,6 +2777,11 @@ public partial class MainWindow : Window
         try { _frameLoadCts?.Cancel(); _frameLoadCts?.Dispose(); } catch { }
         try { _filmstripCts?.Cancel(); _filmstripCts?.Dispose(); } catch { }
         try { _exportCts?.Cancel(); _exportCts?.Dispose(); } catch { }
+        try { _nativeFrameCts?.Cancel(); _nativeFrameCts?.Dispose(); } catch { }
+        try { _highSpeedFrameCts?.Cancel(); _highSpeedFrameCts?.Dispose(); } catch { }
+        try { _proxyCts?.Cancel(); _proxyCts?.Dispose(); } catch { }
         _frameCache.Dispose();
+        SettingsService.CleanupOldTempRecordings(
+            protectedPaths: [_currentVideoPath, _originalVideoPath, _activePlaybackPath]);
     }
 }

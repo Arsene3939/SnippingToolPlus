@@ -31,6 +31,8 @@ public sealed class FrameCacheService : IDisposable
     private int _previewW;
     private int _previewH;
     private int _lastRequestedFrame = -1;
+    private long _videoGeneration;
+    private int _disposed;
 
     public VideoInfo? CurrentInfo => _info;
     public bool IsPreviewDownscaled => _info != null && (_info.Width > _previewW || _info.Height > _previewH);
@@ -176,17 +178,6 @@ public sealed class FrameCacheService : IDisposable
 
     public void LoadVideo(VideoInfo info)
     {
-        lock (_lock)
-        {
-            _cache.Clear();
-            _lru.Clear();
-            _nativeCache.Clear();
-            _nativeLru.Clear();
-            _info = info;
-            _videoPath = info.FilePath;
-        }
-        _lastRequestedFrame = -1;
-
         // Cap preview decode resolution to 1920px wide for ultra-fast frame stepping while staying razor-sharp
         int w = Math.Max(16, info.Width);
         int h = Math.Max(16, info.Height);
@@ -195,14 +186,29 @@ public sealed class FrameCacheService : IDisposable
             h = (int)Math.Round(h * (1920.0 / w));
             w = 1920;
         }
-        _previewW = Math.Max(2, w & ~1);
-        _previewH = Math.Max(2, h & ~1);
+        int previewW = Math.Max(2, w & ~1);
+        int previewH = Math.Max(2, h & ~1);
+
+        lock (_lock)
+        {
+            _videoGeneration++;
+            _cache.Clear();
+            _lru.Clear();
+            _nativeCache.Clear();
+            _nativeLru.Clear();
+            _info = info;
+            _videoPath = info.FilePath;
+            _previewW = previewW;
+            _previewH = previewH;
+        }
+        _lastRequestedFrame = -1;
     }
 
     public void Clear()
     {
         lock (_lock)
         {
+            _videoGeneration++;
             _cache.Clear();
             _lru.Clear();
             _nativeCache.Clear();
@@ -246,13 +252,26 @@ public sealed class FrameCacheService : IDisposable
     /// </summary>
     public async Task<BitmapSource?> GetNativeFrameAsync(int frameIndex, CancellationToken ct = default)
     {
-        var info = _info;
-        var videoPath = _videoPath;
+        if (Volatile.Read(ref _disposed) != 0)
+            return null;
+
+        VideoInfo? info;
+        string videoPath;
+        long gen;
+        bool isDownscaled;
+        lock (_lock)
+        {
+            info = _info;
+            videoPath = _videoPath;
+            gen = _videoGeneration;
+            isDownscaled = info != null && (info.Width > _previewW || info.Height > _previewH);
+        }
+
         if (info == null || string.IsNullOrEmpty(videoPath) || !File.Exists(videoPath))
             return null;
 
         frameIndex = Math.Clamp(frameIndex, 0, Math.Max(0, info.TotalFrames - 1));
-        if (!IsPreviewDownscaled)
+        if (!isDownscaled)
             return await GetFrameAsync(frameIndex, ct).ConfigureAwait(false);
 
         if (TryGetNativeCachedFrame(frameIndex, out var cached))
@@ -265,11 +284,16 @@ public sealed class FrameCacheService : IDisposable
         bool acquired = false;
         try
         {
+            if (Volatile.Read(ref _disposed) != 0)
+                return null;
             await _decodeSem.WaitAsync(ct).ConfigureAwait(false);
             acquired = true;
 
-            if (!string.Equals(_videoPath, videoPath, StringComparison.OrdinalIgnoreCase))
-                return null;
+            lock (_lock)
+            {
+                if (_videoGeneration != gen || !string.Equals(_videoPath, videoPath, StringComparison.OrdinalIgnoreCase))
+                    return null;
+            }
             if (TryGetNativeCachedFrame(frameIndex, out cached))
                 return cached;
 
@@ -312,8 +336,7 @@ public sealed class FrameCacheService : IDisposable
                     if (n <= 0) break;
                     read += n;
                 }
-                if (read < frameBytes || ct.IsCancellationRequested ||
-                    !string.Equals(_videoPath, videoPath, StringComparison.OrdinalIgnoreCase))
+                if (read < frameBytes || ct.IsCancellationRequested)
                     return null;
 
                 var bmp = BitmapSource.Create(
@@ -321,26 +344,33 @@ public sealed class FrameCacheService : IDisposable
                     PixelFormats.Bgra32, null, buf, stride);
                 bmp.Freeze();
 
-                PutNativeCache(videoPath, frameIndex, bmp);
-                return bmp;
+                return PutNativeCache(gen, videoPath, frameIndex, bmp) ? bmp : null;
             }
             finally
             {
                 try { if (!p.HasExited) p.Kill(entireProcessTree: true); } catch { }
             }
         }
+        catch (ObjectDisposedException)
+        {
+            return null;
+        }
         finally
         {
-            if (acquired) _decodeSem.Release();
+            if (acquired)
+            {
+                try { _decodeSem.Release(); } catch (ObjectDisposedException) { }
+            }
         }
     }
 
-    private void PutNativeCache(string expectedVideoPath, int frameIndex, BitmapSource bmp)
+    private bool PutNativeCache(long expectedGen, string expectedVideoPath, int frameIndex, BitmapSource bmp)
     {
         lock (_lock)
         {
-            if (!string.Equals(_videoPath, expectedVideoPath, StringComparison.OrdinalIgnoreCase))
-                return;
+            if (_videoGeneration != expectedGen ||
+                !string.Equals(_videoPath, expectedVideoPath, StringComparison.OrdinalIgnoreCase))
+                return false;
             if (_nativeCache.ContainsKey(frameIndex))
                 _nativeLru.Remove(frameIndex);
 
@@ -353,15 +383,33 @@ public sealed class FrameCacheService : IDisposable
                 _nativeLru.RemoveLast();
                 _nativeCache.Remove(oldest);
             }
+            return true;
         }
     }
 
     public async Task<BitmapSource?> GetFrameAsync(int frameIndex, CancellationToken ct = default)
     {
-        if (_info == null || string.IsNullOrEmpty(_videoPath) || !File.Exists(_videoPath))
+        if (Volatile.Read(ref _disposed) != 0)
             return null;
 
-        frameIndex = Math.Clamp(frameIndex, 0, Math.Max(0, _info.TotalFrames - 1));
+        VideoInfo? info;
+        string videoPath;
+        int previewW;
+        int previewH;
+        long gen;
+        lock (_lock)
+        {
+            info = _info;
+            videoPath = _videoPath;
+            previewW = _previewW;
+            previewH = _previewH;
+            gen = _videoGeneration;
+        }
+
+        if (info == null || string.IsNullOrEmpty(videoPath) || !File.Exists(videoPath))
+            return null;
+
+        frameIndex = Math.Clamp(frameIndex, 0, Math.Max(0, info.TotalFrames - 1));
         bool movingBackward = _lastRequestedFrame >= 0 && frameIndex < _lastRequestedFrame;
         _lastRequestedFrame = frameIndex;
 
@@ -371,8 +419,16 @@ public sealed class FrameCacheService : IDisposable
         bool acquired = false;
         try
         {
+            if (Volatile.Read(ref _disposed) != 0)
+                return null;
             await _decodeSem.WaitAsync(ct).ConfigureAwait(false);
             acquired = true;
+
+            lock (_lock)
+            {
+                if (_videoGeneration != gen)
+                    return null;
+            }
 
             if (TryGetCachedFrame(frameIndex, out cached))
                 return cached;
@@ -381,22 +437,37 @@ public sealed class FrameCacheService : IDisposable
             // Forward stepping/scrubbing caches ahead; backward stepping/scrubbing caches behind!
             int leadBehind = movingBackward ? (BurstFrames - 6) : 4;
             int startFrame = Math.Max(0, frameIndex - leadBehind);
-            int count = Math.Min(BurstFrames, _info.TotalFrames - startFrame);
+            int count = Math.Min(BurstFrames, info.TotalFrames - startFrame);
             if (count <= 0) count = 1;
 
-            await DecodeBurstAsync(startFrame, count, ct).ConfigureAwait(false);
+            await DecodeBurstAsync(videoPath, info.Fps > 0 ? info.Fps : 30.0, previewW, previewH, gen, startFrame, count, ct).ConfigureAwait(false);
+
+            lock (_lock)
+            {
+                if (_videoGeneration != gen)
+                    return null;
+            }
 
             if (TryGetCachedFrame(frameIndex, out cached))
                 return cached;
 
             if (!ct.IsCancellationRequested)
             {
-                await DecodeBurstAsync(frameIndex, 1, ct).ConfigureAwait(false);
+                await DecodeBurstAsync(videoPath, info.Fps > 0 ? info.Fps : 30.0, previewW, previewH, gen, frameIndex, 1, ct).ConfigureAwait(false);
+                lock (_lock)
+                {
+                    if (_videoGeneration != gen)
+                        return null;
+                }
                 TryGetCachedFrame(frameIndex, out cached);
             }
             return cached;
         }
         catch (OperationCanceledException)
+        {
+            return null;
+        }
+        catch (ObjectDisposedException)
         {
             return null;
         }
@@ -406,24 +477,29 @@ public sealed class FrameCacheService : IDisposable
         }
         finally
         {
-            if (acquired) _decodeSem.Release();
+            if (acquired)
+            {
+                try { _decodeSem.Release(); } catch (ObjectDisposedException) { }
+            }
         }
     }
 
-    private async Task DecodeBurstAsync(int startFrame, int count, CancellationToken ct)
+    private async Task DecodeBurstAsync(
+        string videoPath, double fps, int previewW, int previewH, long expectedGen,
+        int startFrame, int count, CancellationToken ct)
     {
-        if (_info == null || _previewW <= 0 || _previewH <= 0) return;
+        if (string.IsNullOrEmpty(videoPath) || previewW <= 0 || previewH <= 0) return;
 
         // Accurate seek: fast-seek 1.5s earlier to hit a keyframe, then frame-accurate seek remaining delta
-        double targetSec = startFrame / _info.Fps;
+        double targetSec = startFrame / fps;
         double fastSeek = Math.Max(0, targetSec - 1.5);
         double fineSeek = Math.Max(0, targetSec - fastSeek);
 
         var fastStr = fastSeek.ToString("F6", CultureInfo.InvariantCulture);
         var fineStr = fineSeek.ToString("F6", CultureInfo.InvariantCulture);
 
-        var args = $"-hide_banner -loglevel error -ss {fastStr} -i \"{_videoPath}\" -ss {fineStr} " +
-                   $"-frames:v {count} -vf \"scale={_previewW}:{_previewH}:flags=fast_bilinear\" " +
+        var args = $"-hide_banner -loglevel error -ss {fastStr} -i \"{videoPath}\" -ss {fineStr} " +
+                   $"-frames:v {count} -vf \"scale={previewW}:{previewH}:flags=fast_bilinear\" " +
                    $"-f rawvideo -pix_fmt bgra -";
 
         using var p = new Process
@@ -442,11 +518,12 @@ public sealed class FrameCacheService : IDisposable
         p.ErrorDataReceived += (_, _) => { };
         p.Start();
         p.BeginErrorReadLine();
+        using var reg = ct.Register(() => { try { if (!p.HasExited) p.Kill(entireProcessTree: true); } catch { } });
         try
         {
             var stream = p.StandardOutput.BaseStream;
-            int stride = _previewW * 4;
-            int frameBytes = stride * _previewH;
+            int stride = previewW * 4;
+            int frameBytes = stride * previewH;
             var buf = new byte[frameBytes];
 
             for (int i = 0; i < count; i++)
@@ -463,11 +540,12 @@ public sealed class FrameCacheService : IDisposable
                 if (read < frameBytes) break;
 
                 var bmp = BitmapSource.Create(
-                    _previewW, _previewH, 96, 96,
+                    previewW, previewH, 96, 96,
                     PixelFormats.Bgra32, null, buf, stride);
                 bmp.Freeze();
 
-                PutCache(startFrame + i, bmp);
+                if (!PutCache(expectedGen, startFrame + i, bmp))
+                    break;
             }
         }
         finally
@@ -476,10 +554,12 @@ public sealed class FrameCacheService : IDisposable
         }
     }
 
-    private void PutCache(int frameIndex, BitmapSource bmp)
+    private bool PutCache(long expectedGen, int frameIndex, BitmapSource bmp)
     {
         lock (_lock)
         {
+            if (_videoGeneration != expectedGen)
+                return false;
             if (_cache.ContainsKey(frameIndex))
             {
                 _lru.Remove(frameIndex);
@@ -493,25 +573,34 @@ public sealed class FrameCacheService : IDisposable
                 _lru.RemoveLast();
                 _cache.Remove(oldest);
             }
+            return true;
         }
     }
 
     public async Task<List<BitmapSource>> GenerateFilmstripAsync(int thumbCount = 12, int thumbHeight = 52, CancellationToken ct = default)
     {
         var list = new List<BitmapSource>();
-        if (_info == null || string.IsNullOrEmpty(_videoPath) || !File.Exists(_videoPath))
+        VideoInfo? info;
+        string videoPath;
+        lock (_lock)
+        {
+            info = _info;
+            videoPath = _videoPath;
+        }
+
+        if (info == null || string.IsNullOrEmpty(videoPath) || !File.Exists(videoPath))
             return list;
 
-        int thumbW = Math.Max(32, (int)Math.Round(thumbHeight * (_info.Width / (double)Math.Max(1, _info.Height))));
+        int thumbW = Math.Max(32, (int)Math.Round(thumbHeight * (info.Width / (double)Math.Max(1, info.Height))));
         thumbW &= ~1;
         thumbHeight &= ~1;
 
-        double fpsFilter = _info.DurationSeconds > 0.1
-            ? Math.Max(0.05, thumbCount / _info.DurationSeconds)
+        double fpsFilter = info.DurationSeconds > 0.1
+            ? Math.Max(0.05, thumbCount / info.DurationSeconds)
             : 1.0;
 
         var fpsStr = fpsFilter.ToString("F4", CultureInfo.InvariantCulture);
-        var args = $"-hide_banner -loglevel error -i \"{_videoPath}\" " +
+        var args = $"-hide_banner -loglevel error -i \"{videoPath}\" " +
                    $"-vf \"fps={fpsStr},scale={thumbW}:{thumbHeight}:flags=fast_bilinear\" " +
                    $"-frames:v {thumbCount} -f rawvideo -pix_fmt bgra -";
 
@@ -530,6 +619,7 @@ public sealed class FrameCacheService : IDisposable
         p.ErrorDataReceived += (_, _) => { };
         p.Start();
         p.BeginErrorReadLine();
+        using var reg = ct.Register(() => { try { if (!p.HasExited) p.Kill(entireProcessTree: true); } catch { } });
         try
         {
             var stream = p.StandardOutput.BaseStream;
@@ -644,7 +734,12 @@ public sealed class FrameCacheService : IDisposable
 
     public void Dispose()
     {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
         Clear();
-        _decodeSem.Dispose();
+        if (_decodeSem.Wait(0))
+        {
+            try { _decodeSem.Release(); } catch { }
+            try { _decodeSem.Dispose(); } catch { }
+        }
     }
 }
