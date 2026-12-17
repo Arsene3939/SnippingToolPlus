@@ -4,7 +4,10 @@ using System.Windows.Controls;
 using System.Windows.Ink;
 using System.Windows.Input;
 using System.Windows.Interop;
+using System.Drawing.Imaging;
+using System.Runtime.InteropServices;
 using System.Windows.Media;
+using System.Windows.Media.Animation;
 using System.Windows.Media.Imaging;
 using System.Windows.Shapes;
 using SnippingToolPlus.Services;
@@ -20,10 +23,26 @@ public enum ScreenshotCompletionAction
 
 public partial class CaptureOverlayWindow : Window
 {
-    private enum DragAction { None, DrawNew, Move, Resize, Freeform }
+    private enum DragAction { None, DrawNew, Move, Resize, Freeform, SelectOcrText }
+    private enum OverlaySubMode { Normal, TextExtractor, ColorPicker }
     private enum MarkupActionKind { AddStroke, EraseStroke, AddShape }
     private record MarkupHistoryItem(MarkupActionKind Kind, Stroke? Stroke, UIElement? Shape);
     private sealed record CaptureModeChoice(int Mode, string Icon, string Label);
+    private sealed record OcrOverlayToken(int LineIndex, int WordIndex, string Text, Rect BoundsDip, Border Visual);
+
+    private static readonly SolidColorBrush OcrBoxNormalBg = FreezeBrush(System.Windows.Media.Color.FromArgb(0x36, 0xFF, 0xFF, 0xFF));
+    private static readonly SolidColorBrush OcrBoxNormalBorder = FreezeBrush(System.Windows.Media.Color.FromArgb(0xC8, 0xFF, 0xFF, 0xFF));
+    private static readonly SolidColorBrush OcrBoxHoverBg = FreezeBrush(System.Windows.Media.Color.FromArgb(0x55, 0xFF, 0xFF, 0xFF));
+    private static readonly SolidColorBrush OcrBoxHoverBorder = FreezeBrush(System.Windows.Media.Color.FromArgb(0xFF, 0xFF, 0xFF, 0xFF));
+    private static readonly SolidColorBrush OcrBoxSelectedBg = FreezeBrush(System.Windows.Media.Color.FromArgb(0x99, 0x00, 0x78, 0xD4));
+    private static readonly SolidColorBrush OcrBoxSelectedBorder = FreezeBrush(System.Windows.Media.Color.FromArgb(0xFF, 0x60, 0xCD, 0xFF));
+
+    private static SolidColorBrush FreezeBrush(System.Windows.Media.Color c)
+    {
+        var b = new SolidColorBrush(c);
+        b.Freeze();
+        return b;
+    }
 
     private static readonly CaptureModeChoice ModeChoiceRect = new(0, "\uF407", "矩形");
     private static readonly CaptureModeChoice ModeChoiceWindow = new(1, "\uE737", "視窗");
@@ -49,6 +68,21 @@ public partial class CaptureOverlayWindow : Window
     private bool _hasDraggedRedraw;
     private bool _isReplayingHistory;
     private CancellationTokenSource? _countdownCts;
+
+    // Text Extractor & Color Picker sub-modes
+    private OverlaySubMode _subMode = OverlaySubMode.Normal;
+    private CancellationTokenSource? _ocrCts;
+    private bool _isOcrScanning;
+    private OcrRecognitionResult? _ocrResult;
+    private readonly List<OcrOverlayToken> _ocrTokens = new();
+    private readonly HashSet<OcrOverlayToken> _selectedOcrTokens = new();
+    private System.Windows.Point _ocrDragStartDip;
+    private Storyboard? _ocrScanStoryboard;
+    private string _colorPickerFormat = "HEX";
+    private System.Windows.Media.Color _hoveredColor = Colors.White;
+    private WriteableBitmap? _loupeBitmap;
+    private readonly byte[] _loupePixels = new byte[11 * 11 * 4];
+    private readonly byte[] _loupeRowBuf = new byte[11 * 4];
 
     // Live Markup tool state
     private string _activeLmTool = "Pen"; // Pen, Highlighter, Eraser, Shapes
@@ -83,6 +117,10 @@ public partial class CaptureOverlayWindow : Window
     /// <summary>Set when user confirms a Video Recording.</summary>
     public RecordingConfig? ResultConfig { get; private set; }
     public System.Windows.Point ToolbarScreenDipPos { get; private set; }
+
+    /// <summary>Set when user copies extracted OCR text or a picked color directly from overlay.</summary>
+    public string? ExtractedTextResult { get; private set; }
+    public string? PickedColorResult { get; private set; }
 
     public CaptureOverlayWindow(Bitmap? preCapturedScreen = null, MonitorService.RECT? preCapturedBounds = null)
     {
@@ -165,6 +203,9 @@ public partial class CaptureOverlayWindow : Window
 
         Closed += (_, _) =>
         {
+            StopOcrScanningAnimation();
+            try { _ocrCts?.Cancel(); _ocrCts?.Dispose(); } catch { }
+            _ocrCts = null;
             try { _countdownCts?.Cancel(); _countdownCts?.Dispose(); } catch { }
             _countdownCts = null;
             _frozenBitmap?.Dispose();
@@ -471,8 +512,48 @@ public partial class CaptureOverlayWindow : Window
         if (_countingDown) return;
         if (IsDescendantOf(e.OriginalSource as DependencyObject, FloatingToolbar)) return;
         if (IsDescendantOf(e.OriginalSource as DependencyObject, LiveMarkupToolbarRoot)) return;
+        if (IsDescendantOf(e.OriginalSource as DependencyObject, TextExtractorToolbar)) return;
+        if (IsDescendantOf(e.OriginalSource as DependencyObject, ColorPickerToolbar)) return;
+        if (IsDescendantOf(e.OriginalSource as DependencyObject, OcrSelectionCopyPill)) return;
 
         var pos = e.GetPosition(RootGrid);
+
+        if (_subMode == OverlaySubMode.ColorPicker)
+        {
+            UpdateColorPickerAtDip(pos);
+            string formatted = FormatColor(_hoveredColor, _colorPickerFormat);
+            TrySetClipboardText(formatted);
+            PickedColorResult = formatted;
+            DialogResult = true;
+            Close();
+            return;
+        }
+
+        if (_subMode == OverlaySubMode.TextExtractor)
+        {
+            if (_isOcrScanning) return;
+
+            if (_ocrTokens.Count > 0 && !_selectionDip.IsEmpty && _selectionDip.Contains(pos))
+            {
+                _dragAction = DragAction.SelectOcrText;
+                _ocrDragStartDip = pos;
+                OcrSelectionCopyPill.Visibility = Visibility.Collapsed;
+                OcrDragMarquee.Visibility = Visibility.Collapsed;
+                RootGrid.CaptureMouse();
+                e.Handled = true;
+                return;
+            }
+
+            // Start dragging a new OCR region
+            ClearOcrOverlayResults();
+            _dragAction = DragAction.DrawNew;
+            _dragStartDip = pos;
+            _selectionDip = new Rect(pos, new System.Windows.Size(0, 0));
+            UpdateSelectionVisuals();
+            RootGrid.CaptureMouse();
+            e.Handled = true;
+            return;
+        }
 
         // Allow resize handles during BOTH Recording and Live Markup
         if ((_isRecordingMode || _inLiveMarkupStage) && e.OriginalSource is FrameworkElement fe && fe.Tag is string tag &&
@@ -588,6 +669,52 @@ public partial class CaptureOverlayWindow : Window
         if (_countingDown) return;
         var pos = e.GetPosition(RootGrid);
 
+        if (_subMode == OverlaySubMode.ColorPicker)
+        {
+            bool overToolbar = IsDescendantOf(e.OriginalSource as DependencyObject, ColorPickerToolbar);
+            if (overToolbar)
+            {
+                RootGrid.Cursor = Cursors.Arrow;
+                ColorPickerLoupe.Visibility = Visibility.Collapsed;
+                return;
+            }
+            RootGrid.Cursor = Cursors.Cross;
+            ColorPickerLoupe.Visibility = Visibility.Visible;
+            UpdateColorPickerAtDip(pos);
+            return;
+        }
+
+        if (_subMode == OverlaySubMode.TextExtractor)
+        {
+            if (_dragAction == DragAction.SelectOcrText)
+            {
+                double x = Math.Min(_ocrDragStartDip.X, pos.X);
+                double y = Math.Min(_ocrDragStartDip.Y, pos.Y);
+                double w = Math.Abs(pos.X - _ocrDragStartDip.X);
+                double h = Math.Abs(pos.Y - _ocrDragStartDip.Y);
+                var dragRect = new Rect(x, y, Math.Max(1, w), Math.Max(1, h));
+
+                if (w >= 4 || h >= 4)
+                {
+                    OcrDragMarquee.Visibility = Visibility.Visible;
+                    Canvas.SetLeft(OcrDragMarquee, x);
+                    Canvas.SetTop(OcrDragMarquee, y);
+                    OcrDragMarquee.Width = w;
+                    OcrDragMarquee.Height = h;
+                    UpdateOcrDragSelection(dragRect);
+                }
+                return;
+            }
+
+            if (_dragAction == DragAction.None)
+            {
+                RootGrid.Cursor = (_ocrTokens.Count > 0 && !_selectionDip.IsEmpty && _selectionDip.Contains(pos))
+                    ? Cursors.IBeam
+                    : Cursors.Cross;
+                return;
+            }
+        }
+
         if (_inLiveMarkupStage && _dragAction == DragAction.None)
         {
             RootGrid.Cursor = Cursors.Arrow;
@@ -682,6 +809,32 @@ public partial class CaptureOverlayWindow : Window
         var action = _dragAction;
         _dragAction = DragAction.None;
         RootGrid.ReleaseMouseCapture();
+
+        if (_subMode == OverlaySubMode.TextExtractor)
+        {
+            if (action == DragAction.SelectOcrText)
+            {
+                var upPos = e.GetPosition(RootGrid);
+                OcrDragMarquee.Visibility = Visibility.Collapsed;
+                double dist = double.Hypot(upPos.X - _ocrDragStartDip.X, upPos.Y - _ocrDragStartDip.Y);
+                if (dist < 4.0)
+                {
+                    SelectSingleOcrTokenAt(upPos);
+                }
+                PositionOcrSelectionCopyPill();
+                return;
+            }
+
+            if (action == DragAction.DrawNew && _selectionDip.Width >= 8 && _selectionDip.Height >= 8)
+            {
+                _ = RunOverlayOcrForRegionAsync(_selectionDip, forceCopyAllAndClose: false);
+                return;
+            }
+
+            _selectionDip = Rect.Empty;
+            UpdateSelectionVisuals();
+            return;
+        }
 
         if (!_isRecordingMode && !_inLiveMarkupStage)
         {
@@ -1269,6 +1422,25 @@ public partial class CaptureOverlayWindow : Window
             return;
         }
 
+        if (_subMode == OverlaySubMode.TextExtractor)
+        {
+            if (ctrl && e.Key == Key.C)
+            {
+                e.Handled = true;
+                if (_selectedOcrTokens.Count > 0)
+                    CopySelectedOcrTextAndClose();
+                else if (_ocrResult != null && _ocrResult.Lines.Count > 0)
+                    CopyAllOcrTextAndClose(_ocrResult);
+                return;
+            }
+            return;
+        }
+
+        if (_subMode == OverlaySubMode.ColorPicker)
+        {
+            return;
+        }
+
         // Ctrl+E toggles Quick Markup (exact native Snipping Tool shortcut)
         if (ctrl && e.Key == Key.E && !_isRecordingMode)
         {
@@ -1299,6 +1471,628 @@ public partial class CaptureOverlayWindow : Window
                 else FinishScreenshotRect(_selectionDip, ScreenshotCompletionAction.Capture);
             }
         }
+    }
+
+    // ==================== TEXT EXTRACTOR (NATIVE OCR OVERLAY) ====================
+
+    private void TextExtractorModeBtn_Click(object sender, RoutedEventArgs e)
+    {
+        EnterTextExtractorMode();
+    }
+
+    private void EnterTextExtractorMode()
+    {
+        ExitLiveMarkupStage(clearSelection: true);
+        _subMode = OverlaySubMode.TextExtractor;
+        ClearOcrOverlayResults();
+
+        FrozenScreenImage.Visibility = Visibility.Visible;
+        DimOverlayPath.Visibility = Visibility.Visible;
+        FloatingToolbar.Visibility = Visibility.Collapsed;
+        ColorPickerToolbar.Visibility = Visibility.Collapsed;
+        ColorPickerLoupe.Visibility = Visibility.Collapsed;
+        WindowHoverBorder.Visibility = Visibility.Collapsed;
+        FreeformPolyline.Visibility = Visibility.Collapsed;
+
+        var s = SettingsService.Current;
+        _updatingUi = true;
+        TeAutoCopyMenuItem.IsChecked = s.OcrAutoCopyAllText;
+        TeRemoveLineBreaksMenuItem.IsChecked = s.OcrRemoveLineBreaks;
+        _updatingUi = false;
+
+        TeCopyAllBtn.IsEnabled = true;
+        TeCopyAllLabel.Text = "複製所有文字";
+        TextExtractorToolbar.Visibility = Visibility.Visible;
+        PositionSubModeToolbar(TextExtractorToolbar);
+
+        _selectionDip = Rect.Empty;
+        HelperTextBlock.Text = "拖曳以選取要擷取文字的區域";
+        UpdateSelectionVisuals();
+        RootGrid.Cursor = Cursors.Cross;
+    }
+
+    private void TeBackBtn_Click(object sender, RoutedEventArgs e) => ExitSubModeToNormal();
+
+    private void TeMoreBtn_Click(object sender, RoutedEventArgs e)
+    {
+        if (TeMoreBtn.ContextMenu != null)
+        {
+            TeMoreBtn.ContextMenu.PlacementTarget = TeMoreBtn;
+            TeMoreBtn.ContextMenu.IsOpen = true;
+        }
+    }
+
+    private void TePreferenceMenuItem_Click(object sender, RoutedEventArgs e)
+    {
+        if (_updatingUi) return;
+        var s = SettingsService.Current;
+        s.OcrAutoCopyAllText = TeAutoCopyMenuItem.IsChecked;
+        s.OcrRemoveLineBreaks = TeRemoveLineBreaksMenuItem.IsChecked;
+        SettingsService.Save();
+    }
+
+    private async void TeCopyAllBtn_Click(object sender, RoutedEventArgs e)
+    {
+        if (_isOcrScanning) return;
+        if (_ocrResult != null && _ocrResult.Lines.Count > 0)
+        {
+            CopyAllOcrTextAndClose(_ocrResult);
+            return;
+        }
+
+        // No region scanned yet: scan the primary monitor (matching native Text Extractor quick copy)
+        var prim = _monitors.FirstOrDefault(m => m.IsPrimary) ?? _monitors.FirstOrDefault();
+        Rect targetDip = prim != null
+            ? new Rect((prim.Left - _virtPhys.Left) / _dpiX, (prim.Top - _virtPhys.Top) / _dpiY, prim.Width / _dpiX, prim.Height / _dpiY)
+            : new Rect(0, 0, ActualWidth, ActualHeight);
+
+        _selectionDip = ClampRect(targetDip);
+        UpdateSelectionVisuals();
+        await RunOverlayOcrForRegionAsync(_selectionDip, forceCopyAllAndClose: true);
+    }
+
+    private async Task RunOverlayOcrForRegionAsync(Rect rectDip, bool forceCopyAllAndClose)
+    {
+        if (_frozenBitmap == null) return;
+
+        try { _ocrCts?.Cancel(); _ocrCts?.Dispose(); } catch { }
+        _ocrCts = new CancellationTokenSource();
+        var ct = _ocrCts.Token;
+
+        _isOcrScanning = true;
+        TeCopyAllBtn.IsEnabled = false;
+        TeCopyAllLabel.Text = "正在辨識文字...";
+        OcrSelectionCopyPill.Visibility = Visibility.Collapsed;
+        OcrOverlayCanvas.Visibility = Visibility.Collapsed;
+        StartOcrScanningAnimation(rectDip);
+
+        try
+        {
+            int relX = (int)Math.Round(rectDip.Left * _dpiX);
+            int relY = (int)Math.Round(rectDip.Top * _dpiY);
+            int physW = Math.Max(1, (int)Math.Round(rectDip.Width * _dpiX));
+            int physH = Math.Max(1, (int)Math.Round(rectDip.Height * _dpiY));
+
+            var cropped = ScreenshotService.CropRectangle(_frozenBitmap, relX, relY, physW, physH);
+            var result = await OcrService.RecognizeAsync(cropped, ct);
+            if (ct.IsCancellationRequested || _subMode != OverlaySubMode.TextExtractor)
+                return;
+
+            StopOcrScanningAnimation();
+            _isOcrScanning = false;
+            _ocrResult = result;
+
+            if (!result.Success)
+            {
+                TeCopyAllBtn.IsEnabled = true;
+                TeCopyAllLabel.Text = "複製所有文字";
+                HelperTextBlock.Text = result.ErrorMessage ?? "文字辨識失敗";
+                HelperTextBlock.Visibility = Visibility.Visible;
+                return;
+            }
+
+            if (result.Lines.Count == 0 || string.IsNullOrWhiteSpace(result.FullText))
+            {
+                TeCopyAllBtn.IsEnabled = false;
+                TeCopyAllLabel.Text = "未偵測到文字";
+                return;
+            }
+
+            if (forceCopyAllAndClose || SettingsService.Current.OcrAutoCopyAllText)
+            {
+                CopyAllOcrTextAndClose(result);
+                return;
+            }
+
+            TeCopyAllBtn.IsEnabled = true;
+            TeCopyAllLabel.Text = "複製所有文字";
+            RenderOverlayOcrTokens(rectDip, result, cropped.PixelWidth, cropped.PixelHeight);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex)
+        {
+            if (!ct.IsCancellationRequested)
+            {
+                StopOcrScanningAnimation();
+                _isOcrScanning = false;
+                TeCopyAllBtn.IsEnabled = true;
+                TeCopyAllLabel.Text = "複製所有文字";
+                HelperTextBlock.Text = $"辨識錯誤：{ex.Message}";
+                HelperTextBlock.Visibility = Visibility.Visible;
+            }
+        }
+    }
+
+    private void StartOcrScanningAnimation(Rect rectDip)
+    {
+        StopOcrScanningAnimation();
+        Canvas.SetLeft(OcrScanningBorder, rectDip.Left);
+        Canvas.SetTop(OcrScanningBorder, rectDip.Top);
+        OcrScanningBorder.Width = Math.Max(8, rectDip.Width);
+        OcrScanningBorder.Height = Math.Max(8, rectDip.Height);
+        OcrScanningBorder.Visibility = Visibility.Visible;
+
+        var sb = new Storyboard();
+
+        var rotateAnim = new DoubleAnimation(0, 360, TimeSpan.FromSeconds(1.4))
+        {
+            RepeatBehavior = RepeatBehavior.Forever
+        };
+        Storyboard.SetTarget(rotateAnim, OcrScanBorderRotate);
+        Storyboard.SetTargetProperty(rotateAnim, new PropertyPath(RotateTransform.AngleProperty));
+        sb.Children.Add(rotateAnim);
+
+        var shimmerAnim = new DoubleAnimation(-1.2, 1.2, TimeSpan.FromSeconds(1.1))
+        {
+            RepeatBehavior = RepeatBehavior.Forever
+        };
+        Storyboard.SetTarget(shimmerAnim, OcrScanShimmerTranslate);
+        Storyboard.SetTargetProperty(shimmerAnim, new PropertyPath(TranslateTransform.XProperty));
+        sb.Children.Add(shimmerAnim);
+
+        _ocrScanStoryboard = sb;
+        sb.Begin(this, isControllable: true);
+    }
+
+    private void StopOcrScanningAnimation()
+    {
+        if (_ocrScanStoryboard != null)
+        {
+            try { _ocrScanStoryboard.Stop(this); } catch { }
+            _ocrScanStoryboard = null;
+        }
+        if (OcrScanningBorder != null)
+            OcrScanningBorder.Visibility = Visibility.Collapsed;
+    }
+
+    private void RenderOverlayOcrTokens(Rect rectDip, OcrRecognitionResult result, int imgPxW, int imgPxH)
+    {
+        OcrBoxesHost.Children.Clear();
+        _ocrTokens.Clear();
+        _selectedOcrTokens.Clear();
+        OcrSelectionCopyPill.Visibility = Visibility.Collapsed;
+
+        if (imgPxW <= 0 || imgPxH <= 0) return;
+
+        Canvas.SetLeft(OcrRegionDimRect, rectDip.Left);
+        Canvas.SetTop(OcrRegionDimRect, rectDip.Top);
+        OcrRegionDimRect.Width = rectDip.Width;
+        OcrRegionDimRect.Height = rectDip.Height;
+
+        double scaleX = rectDip.Width / imgPxW;
+        double scaleY = rectDip.Height / imgPxH;
+
+        for (int lineIdx = 0; lineIdx < result.Lines.Count; lineIdx++)
+        {
+            var line = result.Lines[lineIdx];
+            var words = line.Words.Count > 0
+                ? line.Words
+                : (line.BoundsPx.IsEmpty ? [] : new List<OcrWordResult> { new(line.Text, line.BoundsPx) });
+
+            for (int wordIdx = 0; wordIdx < words.Count; wordIdx++)
+            {
+                var w = words[wordIdx];
+                if (w.BoundsPx.IsEmpty || w.BoundsPx.Width <= 0 || w.BoundsPx.Height <= 0) continue;
+
+                double left = rectDip.Left + w.BoundsPx.Left * scaleX - 2;
+                double top = rectDip.Top + w.BoundsPx.Top * scaleY - 1;
+                double width = Math.Max(8, w.BoundsPx.Width * scaleX + 4);
+                double height = Math.Max(8, w.BoundsPx.Height * scaleY + 2);
+                var boundsDip = new Rect(left, top, width, height);
+
+                var border = new Border
+                {
+                    Width = width,
+                    Height = height,
+                    CornerRadius = new CornerRadius(4),
+                    Background = OcrBoxNormalBg,
+                    BorderBrush = OcrBoxNormalBorder,
+                    BorderThickness = new Thickness(1),
+                    Cursor = Cursors.IBeam,
+                    IsHitTestVisible = true
+                };
+                Canvas.SetLeft(border, left);
+                Canvas.SetTop(border, top);
+
+                var token = new OcrOverlayToken(lineIdx, wordIdx, w.Text, boundsDip, border);
+                border.MouseEnter += (_, _) =>
+                {
+                    if (!_selectedOcrTokens.Contains(token))
+                    {
+                        border.Background = OcrBoxHoverBg;
+                        border.BorderBrush = OcrBoxHoverBorder;
+                    }
+                };
+                border.MouseLeave += (_, _) =>
+                {
+                    if (!_selectedOcrTokens.Contains(token))
+                    {
+                        border.Background = OcrBoxNormalBg;
+                        border.BorderBrush = OcrBoxNormalBorder;
+                    }
+                };
+
+                _ocrTokens.Add(token);
+                OcrBoxesHost.Children.Add(border);
+            }
+        }
+
+        OcrOverlayCanvas.Visibility = Visibility.Visible;
+    }
+
+    private void UpdateOcrDragSelection(Rect dragRect)
+    {
+        _selectedOcrTokens.Clear();
+        foreach (var token in _ocrTokens)
+        {
+            bool hit = token.BoundsDip.IntersectsWith(dragRect);
+            if (hit)
+            {
+                _selectedOcrTokens.Add(token);
+                token.Visual.Background = OcrBoxSelectedBg;
+                token.Visual.BorderBrush = OcrBoxSelectedBorder;
+            }
+            else
+            {
+                token.Visual.Background = OcrBoxNormalBg;
+                token.Visual.BorderBrush = OcrBoxNormalBorder;
+            }
+        }
+    }
+
+    private void SelectSingleOcrTokenAt(System.Windows.Point ptDip)
+    {
+        _selectedOcrTokens.Clear();
+        OcrOverlayToken? hitToken = _ocrTokens.FirstOrDefault(t => t.BoundsDip.Contains(ptDip));
+
+        foreach (var token in _ocrTokens)
+        {
+            bool selected = hitToken != null && token.LineIndex == hitToken.LineIndex;
+            if (selected)
+            {
+                _selectedOcrTokens.Add(token);
+                token.Visual.Background = OcrBoxSelectedBg;
+                token.Visual.BorderBrush = OcrBoxSelectedBorder;
+            }
+            else
+            {
+                token.Visual.Background = OcrBoxNormalBg;
+                token.Visual.BorderBrush = OcrBoxNormalBorder;
+            }
+        }
+    }
+
+    private void PositionOcrSelectionCopyPill()
+    {
+        if (_selectedOcrTokens.Count == 0)
+        {
+            OcrSelectionCopyPill.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        double minX = _selectedOcrTokens.Min(t => t.BoundsDip.Left);
+        double maxX = _selectedOcrTokens.Max(t => t.BoundsDip.Right);
+        double minY = _selectedOcrTokens.Min(t => t.BoundsDip.Top);
+        double maxY = _selectedOcrTokens.Max(t => t.BoundsDip.Bottom);
+
+        OcrSelectionCopyPill.Measure(new System.Windows.Size(double.PositiveInfinity, double.PositiveInfinity));
+        double pillW = OcrSelectionCopyPill.DesiredSize.Width;
+        double pillH = OcrSelectionCopyPill.DesiredSize.Height;
+
+        double left = Math.Clamp((minX + maxX - pillW) / 2.0, 8, Math.Max(8, ActualWidth - pillW - 8));
+        double top = maxY + 8;
+        if (top + pillH > ActualHeight - 8)
+            top = Math.Max(8, minY - pillH - 8);
+
+        Canvas.SetLeft(OcrSelectionCopyPill, left);
+        Canvas.SetTop(OcrSelectionCopyPill, top);
+        OcrSelectionCopyPill.Visibility = Visibility.Visible;
+    }
+
+    private void OcrCopySelectedBtn_Click(object sender, RoutedEventArgs e)
+    {
+        CopySelectedOcrTextAndClose();
+    }
+
+    private void CopySelectedOcrTextAndClose()
+    {
+        if (_selectedOcrTokens.Count == 0) return;
+
+        var groupedLines = _selectedOcrTokens
+            .OrderBy(t => t.LineIndex)
+            .ThenBy(t => t.WordIndex)
+            .GroupBy(t => t.LineIndex)
+            .Select(g => OcrService.JoinWordsInLine(g.Select(t => t.Text)));
+
+        string text = OcrService.FormatJoinedText(groupedLines, SettingsService.Current.OcrRemoveLineBreaks);
+        if (string.IsNullOrEmpty(text)) return;
+
+        TrySetClipboardText(text);
+        ExtractedTextResult = text;
+        DialogResult = true;
+        Close();
+    }
+
+    private void CopyAllOcrTextAndClose(OcrRecognitionResult result)
+    {
+        string text = OcrService.FormatJoinedText(
+            result.Lines.Select(l => l.Text),
+            SettingsService.Current.OcrRemoveLineBreaks);
+        if (string.IsNullOrEmpty(text)) return;
+
+        TrySetClipboardText(text);
+        ExtractedTextResult = text;
+        DialogResult = true;
+        Close();
+    }
+
+    private static void TrySetClipboardText(string text)
+    {
+        for (int attempt = 0; attempt < 3; attempt++)
+        {
+            try
+            {
+                Clipboard.SetDataObject(text, true);
+                return;
+            }
+            catch
+            {
+                Thread.Sleep(25);
+            }
+        }
+    }
+
+    private void ClearOcrOverlayResults()
+    {
+        StopOcrScanningAnimation();
+        try { _ocrCts?.Cancel(); _ocrCts?.Dispose(); } catch { }
+        _ocrCts = null;
+        _isOcrScanning = false;
+        _ocrResult = null;
+        _ocrTokens.Clear();
+        _selectedOcrTokens.Clear();
+        if (OcrBoxesHost != null) OcrBoxesHost.Children.Clear();
+        if (OcrOverlayCanvas != null) OcrOverlayCanvas.Visibility = Visibility.Collapsed;
+        if (OcrDragMarquee != null) OcrDragMarquee.Visibility = Visibility.Collapsed;
+        if (OcrSelectionCopyPill != null) OcrSelectionCopyPill.Visibility = Visibility.Collapsed;
+        if (_subMode == OverlaySubMode.TextExtractor && TeCopyAllBtn != null && TeCopyAllLabel != null)
+        {
+            TeCopyAllBtn.IsEnabled = true;
+            TeCopyAllLabel.Text = "複製所有文字";
+        }
+    }
+
+    // ==================== COLOR PICKER (NATIVE EYEDROPPER OVERLAY) ====================
+
+    private void ColorPickerModeBtn_Click(object sender, RoutedEventArgs e)
+    {
+        EnterColorPickerMode();
+    }
+
+    private void EnterColorPickerMode()
+    {
+        ExitLiveMarkupStage(clearSelection: true);
+        ClearOcrOverlayResults();
+        _subMode = OverlaySubMode.ColorPicker;
+
+        FrozenScreenImage.Visibility = Visibility.Visible;
+        DimOverlayPath.Visibility = Visibility.Collapsed;
+        SelectionBorder.Visibility = Visibility.Collapsed;
+        SizeBadge.Visibility = Visibility.Collapsed;
+        HelperTextBlock.Visibility = Visibility.Collapsed;
+        WindowHoverBorder.Visibility = Visibility.Collapsed;
+        FreeformPolyline.Visibility = Visibility.Collapsed;
+        FloatingToolbar.Visibility = Visibility.Collapsed;
+        TextExtractorToolbar.Visibility = Visibility.Collapsed;
+
+        _colorPickerFormat = SettingsService.Current.ColorPickerFormat is "RGB" or "HSL"
+            ? SettingsService.Current.ColorPickerFormat
+            : "HEX";
+
+        _updatingUi = true;
+        CpFormatComboBox.SelectedIndex = _colorPickerFormat switch { "RGB" => 1, "HSL" => 2, _ => 0 };
+        _updatingUi = false;
+
+        ColorPickerToolbar.Visibility = Visibility.Visible;
+        PositionSubModeToolbar(ColorPickerToolbar);
+        ColorPickerLoupe.Visibility = Visibility.Visible;
+        RootGrid.Cursor = Cursors.Cross;
+
+        var curPos = Mouse.GetPosition(RootGrid);
+        UpdateColorPickerAtDip(curPos);
+    }
+
+    private void CpBackBtn_Click(object sender, RoutedEventArgs e) => ExitSubModeToNormal();
+
+    private void CpFormatComboBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (!IsLoaded || _updatingUi || CpFormatComboBox.SelectedItem is not ComboBoxItem item) return;
+        _colorPickerFormat = item.Tag?.ToString() ?? "HEX";
+        SettingsService.Current.ColorPickerFormat = _colorPickerFormat;
+        SettingsService.Save();
+        UpdateColorPickerReadout();
+    }
+
+    private void Window_PreviewMouseWheel(object sender, MouseWheelEventArgs e)
+    {
+        if (_subMode != OverlaySubMode.ColorPicker) return;
+        e.Handled = true;
+        string[] formats = ["HEX", "RGB", "HSL"];
+        int idx = Array.IndexOf(formats, _colorPickerFormat);
+        if (idx < 0) idx = 0;
+        idx = (idx + (e.Delta > 0 ? -1 : 1) + formats.Length) % formats.Length;
+        _colorPickerFormat = formats[idx];
+        SettingsService.Current.ColorPickerFormat = _colorPickerFormat;
+        SettingsService.Save();
+
+        _updatingUi = true;
+        CpFormatComboBox.SelectedIndex = idx;
+        _updatingUi = false;
+        UpdateColorPickerReadout();
+    }
+
+    private void UpdateColorPickerAtDip(System.Windows.Point posDip)
+    {
+        if (_frozenBitmap == null) return;
+
+        int bmpW = _frozenBitmap.Width;
+        int bmpH = _frozenBitmap.Height;
+        int cx = Math.Clamp((int)Math.Round(posDip.X * _dpiX), 0, bmpW - 1);
+        int cy = Math.Clamp((int)Math.Round(posDip.Y * _dpiY), 0, bmpH - 1);
+
+        const int grid = 11;
+        const int half = grid / 2;
+        int srcLeft = Math.Max(0, cx - half);
+        int srcTop = Math.Max(0, cy - half);
+        int srcRight = Math.Min(bmpW, cx + half + 1);
+        int srcBottom = Math.Min(bmpH, cy + half + 1);
+        int lockW = Math.Max(1, srcRight - srcLeft);
+        int lockH = Math.Max(1, srcBottom - srcTop);
+
+        Array.Clear(_loupePixels, 0, _loupePixels.Length);
+        var lockRect = new System.Drawing.Rectangle(srcLeft, srcTop, lockW, lockH);
+        var data = _frozenBitmap.LockBits(lockRect, ImageLockMode.ReadOnly, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+        try
+        {
+            int copyBytes = lockW * 4;
+            for (int row = 0; row < lockH; row++)
+            {
+                IntPtr rowPtr = data.Scan0 + row * data.Stride;
+                Marshal.Copy(rowPtr, _loupeRowBuf, 0, copyBytes);
+                int dstY = (srcTop + row) - (cy - half);
+                for (int col = 0; col < lockW; col++)
+                {
+                    int dstX = (srcLeft + col) - (cx - half);
+                    int dstIdx = (dstY * grid + dstX) * 4;
+                    int srcIdx = col * 4;
+                    _loupePixels[dstIdx + 0] = _loupeRowBuf[srcIdx + 0]; // B
+                    _loupePixels[dstIdx + 1] = _loupeRowBuf[srcIdx + 1]; // G
+                    _loupePixels[dstIdx + 2] = _loupeRowBuf[srcIdx + 2]; // R
+                    _loupePixels[dstIdx + 3] = 255;                      // A
+                }
+            }
+        }
+        finally
+        {
+            _frozenBitmap.UnlockBits(data);
+        }
+
+        int centerIdx = (half * grid + half) * 4;
+        _hoveredColor = System.Windows.Media.Color.FromRgb(
+            _loupePixels[centerIdx + 2],
+            _loupePixels[centerIdx + 1],
+            _loupePixels[centerIdx + 0]);
+
+        if (_loupeBitmap == null)
+        {
+            _loupeBitmap = new WriteableBitmap(grid, grid, 96, 96, PixelFormats.Bgra32, null);
+            CpLoupeImage.Source = _loupeBitmap;
+        }
+        _loupeBitmap.WritePixels(new Int32Rect(0, 0, grid, grid), _loupePixels, grid * 4, 0);
+
+        UpdateColorPickerReadout();
+
+        // Position loupe near cursor without clipping off the active monitor edges
+        var mon = FindMonitorAtDip(posDip);
+        double monLeft = mon != null ? (mon.Left - _virtPhys.Left) / _dpiX : 0;
+        double monTop = mon != null ? (mon.Top - _virtPhys.Top) / _dpiY : 0;
+        double monRight = mon != null ? monLeft + (mon.Width / _dpiX) : ActualWidth;
+        double monBottom = mon != null ? monTop + (mon.Height / _dpiY) : ActualHeight;
+
+        const double loupeW = 136;
+        const double loupeH = 158;
+        double lx = posDip.X + 20;
+        double ly = posDip.Y + 20;
+        if (lx + loupeW > monRight - 8) lx = posDip.X - loupeW - 14;
+        if (ly + loupeH > monBottom - 8) ly = posDip.Y - loupeH - 14;
+        Canvas.SetLeft(ColorPickerLoupe, Math.Clamp(lx, monLeft + 8, Math.Max(monLeft + 8, monRight - loupeW - 8)));
+        Canvas.SetTop(ColorPickerLoupe, Math.Clamp(ly, monTop + 8, Math.Max(monTop + 8, monBottom - loupeH - 8)));
+    }
+
+    private void UpdateColorPickerReadout()
+    {
+        var brush = new SolidColorBrush(_hoveredColor);
+        brush.Freeze();
+        CpToolbarSwatch.Background = brush;
+        CpLoupeSwatch.Background = brush;
+
+        string formatted = FormatColor(_hoveredColor, _colorPickerFormat);
+        CpToolbarColorText.Text = formatted;
+        CpLoupeText.Text = formatted;
+    }
+
+    private static string FormatColor(System.Windows.Media.Color c, string format)
+    {
+        if (format == "RGB")
+            return $"rgb({c.R}, {c.G}, {c.B})";
+
+        if (format == "HSL")
+        {
+            double r = c.R / 255.0, g = c.G / 255.0, b = c.B / 255.0;
+            double max = Math.Max(r, Math.Max(g, b));
+            double min = Math.Min(r, Math.Min(g, b));
+            double l = (max + min) / 2.0;
+            double h = 0, s = 0;
+            double d = max - min;
+            if (d > 1e-6)
+            {
+                s = l > 0.5 ? d / (2.0 - max - min) : d / (max + min);
+                if (Math.Abs(max - r) < 1e-6) h = ((g - b) / d) + (g < b ? 6 : 0);
+                else if (Math.Abs(max - g) < 1e-6) h = ((b - r) / d) + 2;
+                else h = ((r - g) / d) + 4;
+                h *= 60.0;
+            }
+            return $"hsl({Math.Round(h):F0}, {Math.Round(s * 100):F0}%, {Math.Round(l * 100):F0}%)";
+        }
+
+        return $"#{c.R:X2}{c.G:X2}{c.B:X2}";
+    }
+
+    private void PositionSubModeToolbar(FrameworkElement toolbar)
+    {
+        var prim = _monitors.FirstOrDefault(m => m.IsPrimary);
+        double primLeftDip = prim != null ? (prim.Left - _virtPhys.Left) / _dpiX : (0 - _virtPhys.Left) / _dpiX;
+        double primTopDip = prim != null ? (prim.Top - _virtPhys.Top) / _dpiY : (0 - _virtPhys.Top) / _dpiY;
+        double primWidthDip = prim != null ? prim.Width / _dpiX : SystemParameters.PrimaryScreenWidth;
+
+        toolbar.Measure(new System.Windows.Size(double.PositiveInfinity, double.PositiveInfinity));
+        double tbW = toolbar.DesiredSize.Width;
+        Canvas.SetLeft(toolbar, primLeftDip + (primWidthDip - tbW) / 2.0);
+        Canvas.SetTop(toolbar, primTopDip + 16);
+    }
+
+    private void ExitSubModeToNormal()
+    {
+        ClearOcrOverlayResults();
+        _subMode = OverlaySubMode.Normal;
+        TextExtractorToolbar.Visibility = Visibility.Collapsed;
+        ColorPickerToolbar.Visibility = Visibility.Collapsed;
+        ColorPickerLoupe.Visibility = Visibility.Collapsed;
+        DimOverlayPath.Visibility = Visibility.Visible;
+        FloatingToolbar.Visibility = Visibility.Visible;
+        ApplyModeUi();
     }
 
     // ==================== HELPERS ====================

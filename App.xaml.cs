@@ -191,6 +191,20 @@ public partial class App : Application
                 return;
             }
 
+            // Branch 0: Text Extractor / Color Picker direct copy!
+            if (!string.IsNullOrEmpty(overlay.ExtractedTextResult))
+            {
+                _trayIcon?.ShowBalloonTip(2200, "剪取工具 Plus", "已複製擷取文字至剪貼簿", Forms.ToolTipIcon.Info);
+                if (mainWasVisible) ShowMainWindow();
+                return;
+            }
+            if (!string.IsNullOrEmpty(overlay.PickedColorResult))
+            {
+                _trayIcon?.ShowBalloonTip(2200, "剪取工具 Plus", $"已複製色碼 {overlay.PickedColorResult} 至剪貼簿", Forms.ToolTipIcon.Info);
+                if (mainWasVisible) ShowMainWindow();
+                return;
+            }
+
             // Branch 1: Screenshot captured!
             if (overlay.CapturedScreenshot != null)
             {

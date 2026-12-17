@@ -42,4 +42,6 @@ public class ExportOptions
     public double MaxSizeMb { get; set; } = 0; // 0 = no limit
     public bool HasAudio { get; set; } = true;
     public bool PreferNvenc { get; set; } = true;
+    public double AudioVolume { get; set; } = 1.0; // 0.0 - 1.0
+    public bool MuteAudio { get; set; } = false;
 }

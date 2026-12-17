@@ -58,6 +58,11 @@ public class AppSettings
     public double DefaultExportSpeed { get; set; } = 1.0;
     public double DefaultMaxSizeMb { get; set; } = 0; // 0 = unlimited, or 20 / 50 / 95 / custom
 
+    // Text Extractor (OCR) & Color Picker preferences
+    public bool OcrAutoCopyAllText { get; set; } = false;
+    public bool OcrRemoveLineBreaks { get; set; } = false;
+    public string ColorPickerFormat { get; set; } = "HEX"; // HEX, RGB, HSL
+
     // Migration bookkeeping
     public bool MigratedFromSnippingTool { get; set; } = false;
     public string MigrationNote { get; set; } = "";
