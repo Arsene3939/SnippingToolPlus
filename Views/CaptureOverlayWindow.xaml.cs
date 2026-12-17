@@ -105,8 +105,7 @@ public partial class CaptureOverlayWindow : Window
         var s = SettingsService.Current;
         _isRecordingMode = s.IsRecordingMode;
         _quickMarkupEnabled = s.QuickMarkupEnabled;
-        _captureMode = s.CaptureMode;
-        if (_isRecordingMode && _captureMode == 3) _captureMode = 0;
+        _captureMode = s.GetActiveCaptureMode(_isRecordingMode);
 
         QuickMarkupToggleBtn.IsChecked = _quickMarkupEnabled;
         MicToggle.IsChecked = s.IncludeMicrophoneByDefault;
@@ -1097,6 +1096,7 @@ public partial class CaptureOverlayWindow : Window
     {
         if (!_isRecordingMode) return;
         _isRecordingMode = false;
+        _captureMode = SettingsService.Current.GetActiveCaptureMode(isRecordingMode: false);
         SettingsService.Current.IsRecordingMode = false;
         SettingsService.Save();
         ApplyModeUi();
@@ -1106,6 +1106,7 @@ public partial class CaptureOverlayWindow : Window
     {
         if (_isRecordingMode) return;
         _isRecordingMode = true;
+        _captureMode = SettingsService.Current.GetActiveCaptureMode(isRecordingMode: true);
         SettingsService.Current.IsRecordingMode = true;
         SettingsService.Save();
         ApplyModeUi();
@@ -1117,7 +1118,7 @@ public partial class CaptureOverlayWindow : Window
         if (OverlayModeComboBox.SelectedItem is CaptureModeChoice choice)
         {
             _captureMode = choice.Mode;
-            SettingsService.Current.CaptureMode = choice.Mode;
+            SettingsService.Current.SetActiveCaptureMode(_isRecordingMode, choice.Mode);
             SettingsService.Save();
             ApplyModeUi();
         }

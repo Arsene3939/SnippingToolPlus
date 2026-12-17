@@ -54,7 +54,9 @@ public static class SettingsService
         {
             Directory.CreateDirectory(AppDataDir);
             var json = JsonSerializer.Serialize(Current, new JsonSerializerOptions { WriteIndented = true });
-            File.WriteAllText(SettingsFilePath, json, Encoding.UTF8);
+            var tmpPath = SettingsFilePath + ".tmp";
+            File.WriteAllText(tmpPath, json, Encoding.UTF8);
+            File.Move(tmpPath, SettingsFilePath, overwrite: true);
         }
         catch { }
     }
@@ -120,6 +122,14 @@ public static class SettingsService
         {
             s.LastSaveAsFolder = s.AutoSaveFolder;
         }
+        s.ScreenshotCaptureMode = s.ScreenshotCaptureMode.HasValue
+            ? Math.Clamp(s.ScreenshotCaptureMode.Value, 0, 3)
+            : Math.Clamp(s.CaptureMode, 0, 3);
+
+        s.RecordingCaptureMode = s.RecordingCaptureMode.HasValue
+            ? Math.Clamp(s.RecordingCaptureMode.Value, 0, 2)
+            : (s.CaptureMode == 3 ? 0 : Math.Clamp(s.CaptureMode, 0, 2));
+
         if (s.TargetFps is not (30 or 60 or 120))
         {
             s.TargetFps = 60;

@@ -89,6 +89,29 @@ if "%HAS_FFMPEG%"=="0" (
     echo 請先執行：winget install Gyan.FFmpeg  （安裝後請重開終端機再執行本腳本）
 )
 
+rem 2.5. Stop any running SnippingToolPlus instance before building (avoid locked exe)
+tasklist /FI "IMAGENAME eq SnippingToolPlus.exe" /FO CSV /NH 2>nul | find /I "SnippingToolPlus.exe" >nul
+if errorlevel 1 goto :after_stop_instance
+
+echo 偵測到正在執行的 SnippingToolPlus，正在結束舊程序...
+taskkill /F /T /IM SnippingToolPlus.exe >nul 2>&1
+set "WAIT_COUNT=0"
+:wait_kill_loop
+tasklist /FI "IMAGENAME eq SnippingToolPlus.exe" /FO CSV /NH 2>nul | find /I "SnippingToolPlus.exe" >nul
+if errorlevel 1 (
+    echo 已結束舊版 SnippingToolPlus 程序。
+    goto :after_stop_instance
+)
+set /a WAIT_COUNT+=1
+if %WAIT_COUNT% geq 10 (
+    echo [錯誤] 無法結束正在執行的 SnippingToolPlus.exe，請手動關閉後重試。
+    goto :fail
+)
+ping -n 2 127.0.0.1 >nul
+goto :wait_kill_loop
+
+:after_stop_instance
+
 rem 3. Build Release
 echo 正在編譯 Release 版本...
 dotnet build "%CSPROJ%" -c Release --nologo

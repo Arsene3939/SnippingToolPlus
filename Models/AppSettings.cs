@@ -21,7 +21,22 @@ public class AppSettings
     public bool DarkMode { get; set; } = true;
 
     // Recording enhancements
-    public int CaptureMode { get; set; } = 0; // 0 = Rectangle, 1 = Window, 2 = Fullscreen, 3 = Freeform (Screenshot only)
+    // Separate capture region modes for Screenshot vs. Video Recording
+    public int? ScreenshotCaptureMode { get; set; } // 0 = Rectangle, 1 = Window, 2 = Fullscreen, 3 = Freeform
+    public int? RecordingCaptureMode { get; set; }  // 0 = Rectangle, 1 = Window, 2 = Fullscreen
+    public int CaptureMode { get; set; } = 0;       // Legacy fallback for migrating older settings.json
+
+    public int GetActiveCaptureMode(bool isRecordingMode) => isRecordingMode
+        ? Math.Clamp(RecordingCaptureMode ?? 0, 0, 2)
+        : Math.Clamp(ScreenshotCaptureMode ?? 0, 0, 3);
+
+    public void SetActiveCaptureMode(bool isRecordingMode, int mode)
+    {
+        if (isRecordingMode)
+            RecordingCaptureMode = Math.Clamp(mode, 0, 2);
+        else
+            ScreenshotCaptureMode = Math.Clamp(mode, 0, 3);
+    }
     public int TargetFps { get; set; } = 60; // 30, 60, 120
     public bool PreferHardwareEncoding { get; set; } = true;
     public int RecordingQualityCq { get; set; } = 19; // Lower = higher quality (NVENC CQ / x264 CRF)

@@ -156,6 +156,14 @@
                                 <TextBlock Text="剪輯" FontSize="13" VerticalAlignment="Center"/>
                             </StackPanel>
                         </Button>
+                        <Button x:Name="ExportFrameButton" Visibility="Collapsed" Style="{StaticResource AppBarIconButton}"
+                                Margin="4,0,0,0" Click="ExportCurrentFrameBtn_Click"
+                                ToolTip="匯出目前預覽的影格為圖片（播放中無法使用）">
+                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                <TextBlock Text="&#xE722;" FontFamily="{StaticResource IconFont}" FontSize="14" VerticalAlignment="Center" Margin="0,0,7,0"/>
+                                <TextBlock Text="匯出此幀" FontSize="13" VerticalAlignment="Center"/>
+                            </StackPanel>
+                        </Button>
                     </StackPanel>
 
                     <!-- MiddleToolsPanel: Native Snipping Tool Screenshot Annotation Tools (Pen, Highlighter, Eraser, Colors, Undo/Redo) -->
@@ -295,6 +303,15 @@
 
                     <!-- TrimCommandBar Right: Export Save As + ConfirmTrimButton (✓) + CancelTrimButton (✕) -->
                     <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
+                        <Button x:Name="TrimExportFrameBtn" Style="{StaticResource AppBarIconButton}"
+                                Margin="0,0,6,0" Click="ExportCurrentFrameBtn_Click"
+                                ToolTip="匯出目前預覽的影格為圖片（播放中無法使用）">
+                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                <TextBlock Text="&#xE722;" FontFamily="{StaticResource IconFont}" FontSize="14" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                                <TextBlock Text="匯出此幀" FontSize="12.5" VerticalAlignment="Center"/>
+                            </StackPanel>
+                        </Button>
+
                         <Button x:Name="TrimExportSaveAsBtn" Style="{StaticResource AppBarIconButton}"
                                 Margin="0,0,6,0" Click="ExportSaveAsBtn_Click" ToolTip="直接依剪輯/倍速/容量上限另存新檔">
                             <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
@@ -372,22 +389,46 @@
                         <RowDefinition Height="Auto"/>
                     </Grid.RowDefinitions>
 
-                    <!-- Video Viewport -->
-                    <Grid Grid.Row="0" Margin="18,14,18,6">
-                        <MediaElement x:Name="VideoPlayer"
-                                      LoadedBehavior="Manual"
-                                      UnloadedBehavior="Manual"
-                                      ScrubbingEnabled="True"
-                                      Stretch="Uniform"
-                                      MediaOpened="VideoPlayer_MediaOpened"
-                                      MediaEnded="VideoPlayer_MediaEnded"
-                                      MediaFailed="VideoPlayer_MediaFailed"/>
+                    <!-- Video Viewport (non-destructive crisp zoom + pan) -->
+                    <Grid x:Name="VideoViewportContainer" Grid.Row="0" Margin="18,14,18,6" ClipToBounds="True">
+                        <ScrollViewer x:Name="VideoZoomScrollViewer"
+                                      HorizontalScrollBarVisibility="Disabled"
+                                      VerticalScrollBarVisibility="Disabled"
+                                      Background="Transparent"
+                                      Focusable="False"
+                                      UseLayoutRounding="True"
+                                      SnapsToDevicePixels="True"
+                                      SizeChanged="VideoZoomScrollViewer_SizeChanged"
+                                      PreviewMouseWheel="VideoZoomScrollViewer_PreviewMouseWheel"
+                                      PreviewMouseLeftButtonDown="VideoZoomScrollViewer_PreviewMouseLeftButtonDown"
+                                      PreviewMouseMove="VideoZoomScrollViewer_PreviewMouseMove"
+                                      PreviewMouseLeftButtonUp="VideoZoomScrollViewer_PreviewMouseLeftButtonUp"
+                                      LostMouseCapture="VideoZoomScrollViewer_LostMouseCapture">
+                            <Grid x:Name="VideoZoomContent"
+                                  HorizontalAlignment="Center"
+                                  VerticalAlignment="Center"
+                                  UseLayoutRounding="True"
+                                  SnapsToDevicePixels="True">
+                                <MediaElement x:Name="VideoPlayer"
+                                              LoadedBehavior="Manual"
+                                              UnloadedBehavior="Manual"
+                                              ScrubbingEnabled="True"
+                                              Stretch="Uniform"
+                                              UseLayoutRounding="True"
+                                              SnapsToDevicePixels="True"
+                                              MediaOpened="VideoPlayer_MediaOpened"
+                                              MediaEnded="VideoPlayer_MediaEnded"
+                                              MediaFailed="VideoPlayer_MediaFailed"/>
 
-                        <!-- Pixel-exact paused/stepping frame preview -->
-                        <Image x:Name="FramePreviewImage"
-                               Stretch="Uniform"
-                               Visibility="Collapsed"
-                               RenderOptions.BitmapScalingMode="HighQuality"/>
+                                <!-- Pixel-exact paused/stepping frame preview -->
+                                <Image x:Name="FramePreviewImage"
+                                       Stretch="Uniform"
+                                       Visibility="Collapsed"
+                                       UseLayoutRounding="True"
+                                       SnapsToDevicePixels="True"
+                                       RenderOptions.BitmapScalingMode="HighQuality"/>
+                            </Grid>
+                        </ScrollViewer>
 
                         <!-- Subtle top-right technical badge -->
                         <Border HorizontalAlignment="Right" VerticalAlignment="Top"
@@ -395,6 +436,31 @@
                                 BorderThickness="1" CornerRadius="4" Padding="8,3" IsHitTestVisible="False">
                             <TextBlock x:Name="VideoInfoHudText" Text="" FontFamily="{StaticResource MonoFont}"
                                        FontSize="11" Foreground="{StaticResource TextSecondaryBrush}"/>
+                        </Border>
+
+                        <!-- Bottom-right Acrylic Video Preview Zoom Controls -->
+                        <Border x:Name="VideoZoomPill" HorizontalAlignment="Right" VerticalAlignment="Bottom"
+                                Margin="0,0,22,22"
+                                Background="#C8202020" BorderBrush="{StaticResource BorderSubtleBrush}"
+                                BorderThickness="1" CornerRadius="6" Padding="3,2">
+                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                <Button x:Name="VideoZoomOutBtn" Style="{StaticResource AppBarIconButton}"
+                                        Height="24" MinWidth="24" Padding="4,0"
+                                        Click="VideoZoomOutBtn_Click" ToolTip="縮小預覽 (Ctrl+-)">
+                                    <TextBlock Text="&#xE738;" FontFamily="{StaticResource IconFont}" FontSize="11"/>
+                                </Button>
+                                <Button x:Name="VideoZoomResetBtn" Style="{StaticResource AppBarIconButton}"
+                                        Height="24" MinWidth="46" Padding="6,0"
+                                        Click="VideoZoomResetBtn_Click" ToolTip="點一下重設 100% (Ctrl+0)；Ctrl+滾輪縮放、放大後可拖曳平移">
+                                    <TextBlock x:Name="VideoZoomBadgeText" Text="100%" FontFamily="{StaticResource MonoFont}"
+                                               FontSize="11" Foreground="{StaticResource TextPrimaryBrush}"/>
+                                </Button>
+                                <Button x:Name="VideoZoomInBtn" Style="{StaticResource AppBarIconButton}"
+                                        Height="24" MinWidth="24" Padding="4,0"
+                                        Click="VideoZoomInBtn_Click" ToolTip="放大預覽 (Ctrl++)">
+                                    <TextBlock Text="&#xE710;" FontFamily="{StaticResource IconFont}" FontSize="11"/>
+                                </Button>
+                            </StackPanel>
                         </Border>
 
                         <!-- Native InfoBar / Toast Banner (Copied / Saved / Applied) -->
@@ -630,8 +696,8 @@
                                         <ToggleButton x:Name="Spd10Btn" Content="1x"   Style="{StaticResource CompactPresetToggle}" Click="SpeedPreset_Click" Tag="1.0" IsChecked="True"/>
                                         <ToggleButton x:Name="Spd15Btn" Content="1.5x" Style="{StaticResource CompactPresetToggle}" Click="SpeedPreset_Click" Tag="1.5"/>
                                         <ToggleButton x:Name="Spd20Btn" Content="2x"   Style="{StaticResource CompactPresetToggle}" Click="SpeedPreset_Click" Tag="2.0"/>
-                                        <TextBox x:Name="CustomSpeedBox" Width="46" Text="1.0" Style="{StaticResource WinUITextBox}"
-                                                 Margin="4,0,0,0" TextChanged="CustomSpeedBox_TextChanged" ToolTip="自訂倍速 (0.1 ~ 16.0)"/>
+                                        <TextBox x:Name="CustomSpeedBox" Width="54" Text="1.0" Style="{StaticResource WinUITextBox}"
+                                                 Margin="4,0,0,0" TextChanged="CustomSpeedBox_TextChanged" LostFocus="CustomSpeedBox_LostFocus" ToolTip="自訂倍速 (0.1 ~ 100.0)"/>
                                         <TextBlock Text="x" FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" VerticalAlignment="Center" Margin="3,0,0,0"/>
                                     </StackPanel>
 

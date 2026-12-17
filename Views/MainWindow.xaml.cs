@@ -57,7 +57,13 @@ public partial class MainWindow : Window
     private int _trimStartFrame;
     private int _trimEndFrame;
 
+    private const double MaxNativeMediaElementSpeedRatio = 8.0;
     private double _exportSpeed = 1.0;
+    private bool _isHighSpeedPlayback;
+    private readonly System.Diagnostics.Stopwatch _highSpeedStopwatch = new();
+    private double _highSpeedAnchorSec;
+    private bool _highSpeedDecodingFrame;
+    private CancellationTokenSource? _highSpeedFrameCts;
     private double _maxSizeMb = 0.0;
 
     private TimelineDragMode _dragMode = TimelineDragMode.None;
@@ -70,6 +76,16 @@ public partial class MainWindow : Window
     private string _playbackProxySourcePath = "";
     private bool _isBuildingProxy;
 
+    private const double MinVideoPreviewZoom = 1.0;
+    private const double MaxVideoPreviewZoom = 5.0;
+    private static readonly double[] VideoPreviewZoomSteps = [1.0, 1.25, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0];
+    private double _videoPreviewZoom = 1.0;
+    private bool _isPanningVideo;
+    private Point _videoPanStartPoint;
+    private double _videoPanStartHOffset;
+    private double _videoPanStartVOffset;
+    private CancellationTokenSource? _nativeFrameCts;
+
     private double _timelineZoom = 1.0;
     private double _timelineViewStart = 0.0;
     private bool _isPanningTimeline;
@@ -77,6 +93,8 @@ public partial class MainWindow : Window
     private bool _isDraggingZoomThumb;
     private double _zoomThumbDragOffset;
     private bool _isPreviewingHandle;
+    private bool _isExportingFrame;
+    private int _lastDisplayedFrame;
 
     private const double HandleWidth = 11.0;
 
@@ -110,7 +128,7 @@ public partial class MainWindow : Window
         SyncSettingsUi();
     }
 
-    private void SyncSettingsUi()
+    public void SyncSettingsUi()
     {
         _updatingUi = true;
         var s = SettingsService.Current;
@@ -122,9 +140,7 @@ public partial class MainWindow : Window
         MainVideoInd.Visibility = s.IsRecordingMode ? Visibility.Visible : Visibility.Collapsed;
         MainModeFreeformItem.Visibility = s.IsRecordingMode ? Visibility.Collapsed : Visibility.Visible;
         FpsComboBox.Visibility = s.IsRecordingMode ? Visibility.Visible : Visibility.Collapsed;
-        if (s.IsRecordingMode && s.CaptureMode == 3) s.CaptureMode = 0;
-
-        SelectComboByTag(SnippingModeComboBox, s.CaptureMode.ToString());
+        SelectComboByTag(SnippingModeComboBox, s.GetActiveCaptureMode(s.IsRecordingMode).ToString());
         SelectComboByTag(SnipDelayComboBox, s.CountdownSeconds.ToString());
         SelectComboByTag(FpsComboBox, s.TargetFps.ToString());
 
@@ -193,6 +209,7 @@ public partial class MainWindow : Window
         MainContentPage.Visibility = Visibility.Visible;
 
         CloseVideoPlayerInternal();
+        ResetVideoPreviewZoom();
 
         _isShowingScreenshot = true;
         _currentScreenshot = bmp;
@@ -235,6 +252,8 @@ public partial class MainWindow : Window
 
         TrimBtnDivider.Visibility = Visibility.Collapsed;
         TrimButton.Visibility = Visibility.Collapsed;
+        ExportFrameButton.Visibility = Visibility.Collapsed;
+        UpdateExportFrameButtonsState();
         SaveButton.Visibility = Visibility.Visible;
         CopyButton.Visibility = Visibility.Visible;
         MenuShowCurrentFile.IsEnabled = !string.IsNullOrEmpty(_currentScreenshotPath) && File.Exists(_currentScreenshotPath);
@@ -315,6 +334,7 @@ public partial class MainWindow : Window
         VideoStageGrid.Visibility = Visibility.Visible;
         TrimBtnDivider.Visibility = Visibility.Visible;
         TrimButton.Visibility = Visibility.Visible;
+        ExportFrameButton.Visibility = Visibility.Visible;
         SaveButton.Visibility = Visibility.Visible;
         CopyButton.Visibility = Visibility.Visible;
         MenuShowCurrentFile.IsEnabled = true;
@@ -324,6 +344,8 @@ public partial class MainWindow : Window
         SetTrimMode(false);
         SetSpeed(1.0);
         SetMaxSize(0);
+        ResetVideoPreviewZoom();
+        SyncSettingsUi();
 
         if (isFreshRecording && SettingsService.Current.AutoCopyRecordingToClipboard)
         {
@@ -338,6 +360,7 @@ public partial class MainWindow : Window
 
     private void CloseVideoPlayerInternal()
     {
+        CancelNativeFrameUpgrade();
         StopPlaybackInternal();
         try { VideoPlayer.Stop(); } catch { }
         try { VideoPlayer.Close(); } catch { }
@@ -375,7 +398,7 @@ public partial class MainWindow : Window
         VideoPlayer.Source = new Uri(fullPath, UriKind.Absolute);
         VideoPlayer.Volume = VolumeSlider.Value;
         VideoPlayer.IsMuted = true; // Temporarily muted during silent prime to prevent any audio blip
-        VideoPlayer.SpeedRatio = _isTrimMode ? _exportSpeed : 1.0;
+        VideoPlayer.SpeedRatio = GetNativeSpeedRatio();
         // Prime MediaElement immediately so MediaOpened / MediaFailed fires right away instead of deferring until Play()
         try
         {
@@ -404,6 +427,8 @@ public partial class MainWindow : Window
 
         AssignVideoPlayerSource(GetActiveMediaElementPath(path));
 
+        _lastDisplayedFrame = _currentFrame;
+        UpdateExportFrameButtonsState();
         UpdateHudAndCounters();
         UpdateTimelineVisuals();
         UpdateExportEstimate();
@@ -418,8 +443,9 @@ public partial class MainWindow : Window
 
     private async Task LoadFilmstripAsync()
     {
-        _filmstripCts?.Cancel();
+        var oldCts = _filmstripCts;
         _filmstripCts = new CancellationTokenSource();
+        try { oldCts?.Cancel(); oldCts?.Dispose(); } catch { }
         var ct = _filmstripCts.Token;
 
         FilmstripGrid.Children.Clear();
@@ -444,7 +470,9 @@ public partial class MainWindow : Window
     private async Task ShowExactFrameAsync(int frameIndex)
     {
         if (_videoInfo == null) return;
+        CancelNativeFrameUpgrade();
         _currentFrame = Math.Clamp(frameIndex, 0, Math.Max(0, _videoInfo.TotalFrames - 1));
+        _lastDisplayedFrame = _currentFrame;
         UpdateHudAndCounters();
         UpdateTimelineVisuals();
 
@@ -453,10 +481,20 @@ public partial class MainWindow : Window
         var ct = _frameLoadCts.Token;
         try { oldCts?.Cancel(); oldCts?.Dispose(); } catch { }
 
+        if (_videoPreviewZoom > 1.001 && _dragMode == TimelineDragMode.None &&
+            _frameCache.TryGetNativeCachedFrame(_currentFrame, out var nativeCached) && nativeCached != null)
+        {
+            FramePreviewImage.Source = nativeCached;
+            FramePreviewImage.Visibility = Visibility.Visible;
+            return;
+        }
+
         if (_frameCache.TryGetCachedFrame(_currentFrame, out var cached) && cached != null)
         {
             FramePreviewImage.Source = cached;
             FramePreviewImage.Visibility = Visibility.Visible;
+            if (_videoPreviewZoom > 1.001 && _dragMode == TimelineDragMode.None)
+                _ = TryUpgradeToNativeFrameAsync(_currentFrame);
             return;
         }
 
@@ -473,6 +511,8 @@ public partial class MainWindow : Window
             {
                 FramePreviewImage.Source = bmp;
                 FramePreviewImage.Visibility = Visibility.Visible;
+                if (_videoPreviewZoom > 1.001 && _dragMode == TimelineDragMode.None)
+                    _ = TryUpgradeToNativeFrameAsync(_currentFrame);
             }
         }
         catch (OperationCanceledException)
@@ -488,17 +528,29 @@ public partial class MainWindow : Window
     private async Task PreviewFrameWithoutMovingPlayheadAsync(int frameIndex)
     {
         if (_videoInfo == null) return;
+        CancelNativeFrameUpgrade();
         int target = Math.Clamp(frameIndex, 0, Math.Max(0, _videoInfo.TotalFrames - 1));
+        _lastDisplayedFrame = target;
 
         var oldCts = _frameLoadCts;
         _frameLoadCts = new CancellationTokenSource();
         var ct = _frameLoadCts.Token;
         try { oldCts?.Cancel(); oldCts?.Dispose(); } catch { }
 
+        if (_videoPreviewZoom > 1.001 && _dragMode == TimelineDragMode.None &&
+            _frameCache.TryGetNativeCachedFrame(target, out var nativeCached) && nativeCached != null)
+        {
+            FramePreviewImage.Source = nativeCached;
+            FramePreviewImage.Visibility = Visibility.Visible;
+            return;
+        }
+
         if (_frameCache.TryGetCachedFrame(target, out var cached) && cached != null)
         {
             FramePreviewImage.Source = cached;
             FramePreviewImage.Visibility = Visibility.Visible;
+            if (_videoPreviewZoom > 1.001 && _dragMode == TimelineDragMode.None)
+                _ = TryUpgradeToNativeFrameAsync(target);
             return;
         }
 
@@ -514,6 +566,8 @@ public partial class MainWindow : Window
             {
                 FramePreviewImage.Source = bmp;
                 FramePreviewImage.Visibility = Visibility.Visible;
+                if (_videoPreviewZoom > 1.001 && _dragMode == TimelineDragMode.None)
+                    _ = TryUpgradeToNativeFrameAsync(target);
             }
         }
         catch (OperationCanceledException) { }
@@ -523,6 +577,7 @@ public partial class MainWindow : Window
     private void StartPlaybackInternal()
     {
         if (_videoInfo == null) return;
+        CancelNativeFrameUpgrade();
         if (_isBuildingProxy)
         {
             ShowToast("正在建立相容預覽，請稍候片刻再播放...");
@@ -544,29 +599,157 @@ public partial class MainWindow : Window
             AssignVideoPlayerSource(GetActiveMediaElementPath(_currentVideoPath));
         }
 
-        VideoPlayer.IsMuted = _isMuted;
-        VideoPlayer.Volume = VolumeSlider.Value;
-        VideoPlayer.SpeedRatio = _isTrimMode ? _exportSpeed : 1.0;
-        VideoPlayer.Position = TimeSpan.FromSeconds(_videoInfo.FrameToTime(_currentFrame));
-        FramePreviewImage.Visibility = Visibility.Collapsed;
-        VideoPlayer.Play();
+        if (ShouldUseHighSpeedPlayback())
+        {
+            try { VideoPlayer.Pause(); } catch { }
+            _isHighSpeedPlayback = true;
+            _highSpeedAnchorSec = _videoInfo.FrameToTime(_currentFrame);
+            _highSpeedStopwatch.Restart();
+            _highSpeedFrameCts?.Cancel();
+            _highSpeedFrameCts?.Dispose();
+            _highSpeedFrameCts = new CancellationTokenSource();
+            _highSpeedDecodingFrame = false;
+            _lastDisplayedFrame = _currentFrame;
+            if (_frameCache.TryGetCachedFrame(_currentFrame, out var cached) && cached != null)
+            {
+                FramePreviewImage.Source = cached;
+            }
+            FramePreviewImage.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            _isHighSpeedPlayback = false;
+            VideoPlayer.IsMuted = _isMuted;
+            VideoPlayer.Volume = VolumeSlider.Value;
+            VideoPlayer.SpeedRatio = GetNativeSpeedRatio();
+            VideoPlayer.Position = TimeSpan.FromSeconds(_videoInfo.FrameToTime(_currentFrame));
+            FramePreviewImage.Visibility = Visibility.Collapsed;
+            VideoPlayer.Play();
+        }
         _isPlaying = true;
         PlayPauseIcon.Text = "\uE769";
+        UpdateExportFrameButtonsState();
         _playbackTimer.Start();
     }
+
+    private bool ShouldUseHighSpeedPlayback() => _isTrimMode && _exportSpeed > MaxNativeMediaElementSpeedRatio;
+
+    private double GetNativeSpeedRatio() => _isTrimMode
+        ? Math.Min(_exportSpeed, MaxNativeMediaElementSpeedRatio)
+        : 1.0;
 
     private void StopPlaybackInternal()
     {
         _isPlaying = false;
+        _isHighSpeedPlayback = false;
+        _highSpeedStopwatch.Stop();
+        try { _highSpeedFrameCts?.Cancel(); _highSpeedFrameCts?.Dispose(); } catch { }
+        _highSpeedFrameCts = null;
+        _highSpeedDecodingFrame = false;
         _playbackTimer.Stop();
         try { VideoPlayer.Pause(); } catch { }
+        _lastDisplayedFrame = _currentFrame;
         PlayPauseIcon.Text = "\uE768";
+        UpdateExportFrameButtonsState();
+    }
+
+    private void UpdateExportFrameButtonsState()
+    {
+        bool canExport = !_isShowingScreenshot && _videoInfo != null && !_isPlaying && !_isExportingFrame;
+        if (ExportFrameButton != null) ExportFrameButton.IsEnabled = canExport;
+        if (TrimExportFrameBtn != null) TrimExportFrameBtn.IsEnabled = canExport;
+    }
+
+    private async void ExportCurrentFrameBtn_Click(object sender, RoutedEventArgs e)
+    {
+        if (_isPlaying || _isExportingFrame || _isShowingScreenshot || _videoInfo == null ||
+            string.IsNullOrEmpty(_currentVideoPath) || !File.Exists(_currentVideoPath))
+            return;
+
+        string videoPath = _currentVideoPath;
+        int frameIndex = Math.Clamp(_lastDisplayedFrame, 0, Math.Max(0, _videoInfo.TotalFrames - 1));
+        double targetSec = _videoInfo.FrameToTime(frameIndex);
+        string baseName = Path.GetFileNameWithoutExtension(videoPath);
+        if (string.IsNullOrWhiteSpace(baseName)) baseName = "螢幕錄製";
+
+        var dlg = new SaveFileDialog
+        {
+            Title = "匯出目前影格",
+            Filter = "PNG 圖片 (*.png)|*.png|JPEG 圖片 (*.jpg;*.jpeg)|*.jpg;*.jpeg",
+            FileName = $"{baseName}_F{frameIndex}.png",
+            InitialDirectory = Directory.Exists(SettingsService.Current.LastSaveAsFolder)
+                ? SettingsService.Current.LastSaveAsFolder
+                : SettingsService.Current.AutoSaveScreenshotsFolder
+        };
+        if (dlg.ShowDialog(this) != true) return;
+
+        // Re-check in case playback or loaded media changed while dialog was open
+        if (_isPlaying || _isShowingScreenshot || _videoInfo == null ||
+            !string.Equals(_currentVideoPath, videoPath, StringComparison.OrdinalIgnoreCase))
+            return;
+
+        // Snapshot frame-matched fallback BEFORE awaiting FFmpeg so later scrubbing/switching cannot corrupt it
+        BitmapSource? fallbackBmp = null;
+        if (_frameCache.TryGetNativeCachedFrame(frameIndex, out var nativeFallback) && nativeFallback != null)
+        {
+            fallbackBmp = nativeFallback;
+        }
+        else if (_frameCache.TryGetCachedFrame(frameIndex, out var cachedFallback) && cachedFallback != null)
+        {
+            fallbackBmp = cachedFallback;
+        }
+        else if (FramePreviewImage.Visibility == Visibility.Visible &&
+                 _lastDisplayedFrame == frameIndex &&
+                 FramePreviewImage.Source is BitmapSource visibleBmp)
+        {
+            fallbackBmp = visibleBmp;
+        }
+
+        _isExportingFrame = true;
+        UpdateExportFrameButtonsState();
+        try
+        {
+            bool ok = await FrameCacheService.ExtractFullResFrameAsync(videoPath, targetSec, dlg.FileName);
+            if (!ok && fallbackBmp != null)
+            {
+                var ext = Path.GetExtension(dlg.FileName).ToLowerInvariant();
+                BitmapEncoder encoder = ext is ".jpg" or ".jpeg"
+                    ? new JpegBitmapEncoder { QualityLevel = 95 }
+                    : new PngBitmapEncoder();
+                encoder.Frames.Add(BitmapFrame.Create(fallbackBmp));
+                using var fs = File.Create(dlg.FileName);
+                encoder.Save(fs);
+                ok = true;
+            }
+
+            if (ok)
+            {
+                SettingsService.Current.LastSaveAsFolder = Path.GetDirectoryName(dlg.FileName) ?? SettingsService.Current.LastSaveAsFolder;
+                SettingsService.Save();
+                ShowToast($"已匯出影格 F{frameIndex} → {Path.GetFileName(dlg.FileName)}");
+            }
+            else
+            {
+                MessageBox.Show("無法匯出目前影格，請確認影片檔案仍存在。", "匯出影格失敗", MessageBoxButton.OK, MessageBoxImage.Warning);
+            }
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show($"匯出影格失敗：{ex.Message}", "匯出影格失敗", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+        finally
+        {
+            _isExportingFrame = false;
+            UpdateExportFrameButtonsState();
+        }
     }
 
     private async Task PauseAtCurrentPositionAsync()
     {
         if (!_isPlaying) return;
-        var posSec = VideoPlayer.Position.TotalSeconds;
+        double posSec = _isHighSpeedPlayback
+            ? _highSpeedAnchorSec + _highSpeedStopwatch.Elapsed.TotalSeconds * _exportSpeed
+            : VideoPlayer.Position.TotalSeconds;
         StopPlaybackInternal();
         if (_videoInfo != null)
         {
@@ -579,7 +762,11 @@ public partial class MainWindow : Window
     private async void PlaybackTimer_Tick(object? sender, EventArgs e)
     {
         if (!_isPlaying || _videoInfo == null) return;
-        int f = _videoInfo.TimeToFrame(VideoPlayer.Position.TotalSeconds);
+
+        double posSec = _isHighSpeedPlayback
+            ? _highSpeedAnchorSec + _highSpeedStopwatch.Elapsed.TotalSeconds * _exportSpeed
+            : VideoPlayer.Position.TotalSeconds;
+        int f = _videoInfo.TimeToFrame(posSec);
 
         if (_isTrimMode)
         {
@@ -598,18 +785,51 @@ public partial class MainWindow : Window
         }
         else
         {
-            _currentFrame = f;
+            _currentFrame = Math.Clamp(f, 0, Math.Max(0, _videoInfo.TotalFrames - 1));
         }
 
+        _lastDisplayedFrame = _currentFrame;
         UpdateHudAndCounters();
         UpdateTimelineVisuals();
+
+        if (_isHighSpeedPlayback)
+        {
+            if (_frameCache.TryGetCachedFrame(_currentFrame, out var cached) && cached != null)
+            {
+                FramePreviewImage.Source = cached;
+                FramePreviewImage.Visibility = Visibility.Visible;
+            }
+            else if (!_highSpeedDecodingFrame && _highSpeedFrameCts != null)
+            {
+                _highSpeedDecodingFrame = true;
+                int targetFrame = _currentFrame;
+                var sessionCts = _highSpeedFrameCts;
+                var ct = sessionCts.Token;
+                try
+                {
+                    var bmp = await _frameCache.GetFrameAsync(targetFrame, ct);
+                    if (!ct.IsCancellationRequested && _isHighSpeedPlayback && ReferenceEquals(sessionCts, _highSpeedFrameCts) && bmp != null)
+                    {
+                        FramePreviewImage.Source = bmp;
+                        FramePreviewImage.Visibility = Visibility.Visible;
+                    }
+                }
+                catch (OperationCanceledException) { }
+                catch { }
+                finally
+                {
+                    if (ReferenceEquals(sessionCts, _highSpeedFrameCts))
+                        _highSpeedDecodingFrame = false;
+                }
+            }
+        }
     }
 
     private void VideoPlayer_MediaOpened(object sender, RoutedEventArgs e)
     {
         VideoPlayer.IsMuted = _isMuted;
         VideoPlayer.Volume = VolumeSlider.Value;
-        VideoPlayer.SpeedRatio = _isTrimMode ? _exportSpeed : 1.0;
+        VideoPlayer.SpeedRatio = GetNativeSpeedRatio();
     }
 
     private async void VideoPlayer_MediaFailed(object? sender, ExceptionRoutedEventArgs e)
@@ -1216,6 +1436,10 @@ public partial class MainWindow : Window
                 // Restore preview frame to the stationary playhead without moving playhead
                 await ShowExactFrameAsync(_currentFrame);
             }
+            else if (_videoInfo != null && _videoPreviewZoom > 1.001 && !_isPlaying)
+            {
+                _ = TryUpgradeToNativeFrameAsync(_currentFrame);
+            }
         }
     }
 
@@ -1281,11 +1505,285 @@ public partial class MainWindow : Window
         UpdateTimelineVisuals();
     }
 
+    // ==================== VIDEO PREVIEW ZOOM & PAN ====================
+
+    private void CancelNativeFrameUpgrade()
+    {
+        var oldCts = _nativeFrameCts;
+        _nativeFrameCts = null;
+        try { oldCts?.Cancel(); oldCts?.Dispose(); } catch { }
+    }
+
+    private async Task TryUpgradeToNativeFrameAsync(int frameIndex)
+    {
+        if (_videoInfo == null || _isPlaying || _dragMode != TimelineDragMode.None ||
+            _videoPreviewZoom <= 1.001 || !_frameCache.IsPreviewDownscaled)
+            return;
+
+        if (_frameCache.TryGetNativeCachedFrame(frameIndex, out var cached) && cached != null)
+        {
+            if (!_isPlaying && _lastDisplayedFrame == frameIndex && _videoPreviewZoom > 1.001)
+            {
+                FramePreviewImage.Source = cached;
+                FramePreviewImage.Visibility = Visibility.Visible;
+            }
+            return;
+        }
+
+        CancelNativeFrameUpgrade();
+        var cts = new CancellationTokenSource();
+        _nativeFrameCts = cts;
+        var ct = cts.Token;
+
+        try
+        {
+            var nativeBmp = await _frameCache.GetNativeFrameAsync(frameIndex, ct);
+            if (!ct.IsCancellationRequested && ReferenceEquals(cts, _nativeFrameCts) &&
+                !_isPlaying && _lastDisplayedFrame == frameIndex && _videoPreviewZoom > 1.001 && nativeBmp != null)
+            {
+                FramePreviewImage.Source = nativeBmp;
+                FramePreviewImage.Visibility = Visibility.Visible;
+            }
+        }
+        catch (OperationCanceledException) { }
+        catch { }
+    }
+
+    private void ResetVideoPreviewZoom()
+    {
+        CancelNativeFrameUpgrade();
+        _isPanningVideo = false;
+        if (VideoZoomScrollViewer != null && VideoZoomScrollViewer.IsMouseCaptured)
+            VideoZoomScrollViewer.ReleaseMouseCapture();
+        _videoPreviewZoom = MinVideoPreviewZoom;
+        UpdateVideoZoomLayout();
+    }
+
+    private void SetVideoPreviewZoom(double targetZoom, Point? anchorInViewport = null)
+    {
+        double clamped = Math.Clamp(Math.Round(targetZoom, 3), MinVideoPreviewZoom, MaxVideoPreviewZoom);
+        if (Math.Abs(clamped - 1.0) < 0.01) clamped = 1.0;
+
+        bool wasZoomed = _videoPreviewZoom > 1.001;
+        _videoPreviewZoom = clamped;
+        if (_videoPreviewZoom <= 1.001)
+        {
+            CancelNativeFrameUpgrade();
+            _isPanningVideo = false;
+            if (VideoZoomScrollViewer.IsMouseCaptured)
+                VideoZoomScrollViewer.ReleaseMouseCapture();
+        }
+
+        UpdateVideoZoomLayout(anchorInViewport);
+
+        if (_videoPreviewZoom > 1.001 && !wasZoomed && !_isPlaying && _videoInfo != null)
+        {
+            _ = TryUpgradeToNativeFrameAsync(_lastDisplayedFrame);
+        }
+    }
+
+    private void StepVideoPreviewZoom(bool zoomIn)
+    {
+        if (_videoInfo == null) return;
+        double next = _videoPreviewZoom;
+        if (zoomIn)
+        {
+            next = MaxVideoPreviewZoom;
+            foreach (var s in VideoPreviewZoomSteps)
+            {
+                if (s > _videoPreviewZoom + 0.02) { next = s; break; }
+            }
+        }
+        else
+        {
+            next = MinVideoPreviewZoom;
+            for (int i = VideoPreviewZoomSteps.Length - 1; i >= 0; i--)
+            {
+                if (VideoPreviewZoomSteps[i] < _videoPreviewZoom - 0.02) { next = VideoPreviewZoomSteps[i]; break; }
+            }
+        }
+        SetVideoPreviewZoom(next);
+    }
+
+    private void UpdateVideoZoomLayout(Point? anchorInViewport = null)
+    {
+        if (VideoZoomScrollViewer == null || VideoZoomContent == null) return;
+
+        // Always compute the 100% fit baseline from the ScrollViewer's stable outer dimensions
+        // so scrollbar appearance/disappearance never shrinks or drifts the 100% fit size.
+        double baseW = VideoZoomScrollViewer.ActualWidth;
+        double baseH = VideoZoomScrollViewer.ActualHeight;
+
+        if (_videoInfo == null || baseW <= 1 || baseH <= 1)
+        {
+            VideoZoomScrollViewer.HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled;
+            VideoZoomScrollViewer.VerticalScrollBarVisibility = ScrollBarVisibility.Disabled;
+            VideoZoomContent.Width = double.NaN;
+            VideoZoomContent.Height = double.NaN;
+            UpdateVideoZoomUiControls();
+            return;
+        }
+
+        double aspect = (double)Math.Max(1, _videoInfo.Width) / Math.Max(1, _videoInfo.Height);
+        double fitW = baseW;
+        double fitH = fitW / aspect;
+        if (fitH > baseH)
+        {
+            fitH = baseH;
+            fitW = fitH * aspect;
+        }
+
+        if (_videoPreviewZoom <= 1.001)
+        {
+            VideoZoomScrollViewer.HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled;
+            VideoZoomScrollViewer.VerticalScrollBarVisibility = ScrollBarVisibility.Disabled;
+            VideoZoomContent.Width = Math.Max(1.0, Math.Floor(fitW));
+            VideoZoomContent.Height = Math.Max(1.0, Math.Floor(fitH));
+            VideoZoomScrollViewer.ScrollToHorizontalOffset(0);
+            VideoZoomScrollViewer.ScrollToVerticalOffset(0);
+            UpdateVideoZoomUiControls();
+            return;
+        }
+
+        double prevVpW = VideoZoomScrollViewer.ViewportWidth > 1 ? VideoZoomScrollViewer.ViewportWidth : baseW;
+        double prevVpH = VideoZoomScrollViewer.ViewportHeight > 1 ? VideoZoomScrollViewer.ViewportHeight : baseH;
+        double oldW = VideoZoomContent.ActualWidth > 1 ? VideoZoomContent.ActualWidth : fitW;
+        double oldH = VideoZoomContent.ActualHeight > 1 ? VideoZoomContent.ActualHeight : fitH;
+        double anchorX = anchorInViewport?.X ?? (prevVpW / 2.0);
+        double anchorY = anchorInViewport?.Y ?? (prevVpH / 2.0);
+
+        double oldOffsetX = oldW < prevVpW ? (prevVpW - oldW) / 2.0 : 0.0;
+        double oldOffsetY = oldH < prevVpH ? (prevVpH - oldH) / 2.0 : 0.0;
+        double normX = Math.Clamp((VideoZoomScrollViewer.HorizontalOffset + anchorX - oldOffsetX) / oldW, 0.0, 1.0);
+        double normY = Math.Clamp((VideoZoomScrollViewer.VerticalOffset + anchorY - oldOffsetY) / oldH, 0.0, 1.0);
+
+        VideoZoomScrollViewer.HorizontalScrollBarVisibility = ScrollBarVisibility.Auto;
+        VideoZoomScrollViewer.VerticalScrollBarVisibility = ScrollBarVisibility.Auto;
+        double newW = Math.Max(1.0, Math.Round(fitW * _videoPreviewZoom));
+        double newH = Math.Max(1.0, Math.Round(fitH * _videoPreviewZoom));
+        VideoZoomContent.Width = newW;
+        VideoZoomContent.Height = newH;
+
+        VideoZoomScrollViewer.UpdateLayout();
+        double newVpW = VideoZoomScrollViewer.ViewportWidth > 1 ? VideoZoomScrollViewer.ViewportWidth : baseW;
+        double newVpH = VideoZoomScrollViewer.ViewportHeight > 1 ? VideoZoomScrollViewer.ViewportHeight : baseH;
+        double maxH = Math.Max(0.0, newW - newVpW);
+        double maxV = Math.Max(0.0, newH - newVpH);
+        double targetAnchorX = anchorInViewport?.X ?? (newVpW / 2.0);
+        double targetAnchorY = anchorInViewport?.Y ?? (newVpH / 2.0);
+        double targetH = Math.Clamp(normX * newW - targetAnchorX, 0.0, maxH);
+        double targetV = Math.Clamp(normY * newH - targetAnchorY, 0.0, maxV);
+        VideoZoomScrollViewer.ScrollToHorizontalOffset(targetH);
+        VideoZoomScrollViewer.ScrollToVerticalOffset(targetV);
+
+        UpdateVideoZoomUiControls();
+    }
+
+    private void UpdateVideoZoomUiControls()
+    {
+        if (VideoZoomBadgeText != null)
+            VideoZoomBadgeText.Text = $"{Math.Round(_videoPreviewZoom * 100):0}%";
+        if (VideoZoomOutBtn != null)
+            VideoZoomOutBtn.IsEnabled = _videoPreviewZoom > MinVideoPreviewZoom + 0.001;
+        if (VideoZoomInBtn != null)
+            VideoZoomInBtn.IsEnabled = _videoPreviewZoom < MaxVideoPreviewZoom - 0.001;
+        if (VideoZoomContent != null)
+            VideoZoomContent.Cursor = _videoPreviewZoom > 1.001 ? Cursors.SizeAll : Cursors.Arrow;
+    }
+
+    private static bool IsInsideScrollBar(DependencyObject? source)
+    {
+        while (source != null)
+        {
+            if (source is System.Windows.Controls.Primitives.ScrollBar) return true;
+            if (source is Visual or System.Windows.Media.Media3D.Visual3D)
+                source = VisualTreeHelper.GetParent(source);
+            else
+                source = LogicalTreeHelper.GetParent(source);
+        }
+        return false;
+    }
+
+    private void VideoZoomOutBtn_Click(object sender, RoutedEventArgs e) => StepVideoPreviewZoom(zoomIn: false);
+    private void VideoZoomInBtn_Click(object sender, RoutedEventArgs e) => StepVideoPreviewZoom(zoomIn: true);
+    private void VideoZoomResetBtn_Click(object sender, RoutedEventArgs e) => ResetVideoPreviewZoom();
+
+    private void VideoZoomScrollViewer_SizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        if (_videoInfo != null && !_isShowingScreenshot)
+            UpdateVideoZoomLayout();
+    }
+
+    private void VideoZoomScrollViewer_PreviewMouseWheel(object sender, MouseWheelEventArgs e)
+    {
+        if (_videoInfo == null || _isShowingScreenshot) return;
+        if (Keyboard.Modifiers.HasFlag(ModifierKeys.Control))
+        {
+            e.Handled = true;
+            double factor = e.Delta > 0 ? 1.25 : (1.0 / 1.25);
+            var anchor = e.GetPosition(VideoZoomScrollViewer);
+            SetVideoPreviewZoom(_videoPreviewZoom * factor, anchor);
+        }
+    }
+
+    private void VideoZoomScrollViewer_PreviewMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+    {
+        if (_videoInfo == null || _isShowingScreenshot) return;
+        if (IsInsideScrollBar(e.OriginalSource as DependencyObject)) return;
+
+        if (e.ClickCount == 2)
+        {
+            e.Handled = true;
+            if (_videoPreviewZoom > 1.001)
+                ResetVideoPreviewZoom();
+            else
+                SetVideoPreviewZoom(2.0, e.GetPosition(VideoZoomScrollViewer));
+            return;
+        }
+
+        if (_videoPreviewZoom > 1.001)
+        {
+            _isPanningVideo = true;
+            _videoPanStartPoint = e.GetPosition(VideoZoomScrollViewer);
+            _videoPanStartHOffset = VideoZoomScrollViewer.HorizontalOffset;
+            _videoPanStartVOffset = VideoZoomScrollViewer.VerticalOffset;
+            VideoZoomScrollViewer.CaptureMouse();
+            e.Handled = true;
+        }
+    }
+
+    private void VideoZoomScrollViewer_PreviewMouseMove(object sender, MouseEventArgs e)
+    {
+        if (!_isPanningVideo || e.LeftButton != MouseButtonState.Pressed) return;
+        var cur = e.GetPosition(VideoZoomScrollViewer);
+        double dx = cur.X - _videoPanStartPoint.X;
+        double dy = cur.Y - _videoPanStartPoint.Y;
+        VideoZoomScrollViewer.ScrollToHorizontalOffset(
+            Math.Clamp(_videoPanStartHOffset - dx, 0.0, VideoZoomScrollViewer.ScrollableWidth));
+        VideoZoomScrollViewer.ScrollToVerticalOffset(
+            Math.Clamp(_videoPanStartVOffset - dy, 0.0, VideoZoomScrollViewer.ScrollableHeight));
+    }
+
+    private void VideoZoomScrollViewer_PreviewMouseLeftButtonUp(object sender, MouseButtonEventArgs e)
+    {
+        if (!_isPanningVideo) return;
+        _isPanningVideo = false;
+        if (VideoZoomScrollViewer.IsMouseCaptured)
+            VideoZoomScrollViewer.ReleaseMouseCapture();
+        e.Handled = true;
+    }
+
+    private void VideoZoomScrollViewer_LostMouseCapture(object sender, MouseEventArgs e)
+    {
+        _isPanningVideo = false;
+    }
+
     // ==================== SPEED & MAX FILE SIZE ====================
 
     private void SetSpeed(double speed)
     {
-        _exportSpeed = Math.Clamp(speed, 0.1, 16.0);
+        double prevSpeed = _exportSpeed;
+        _exportSpeed = Math.Clamp(speed, VideoExportService.MinSpeed, VideoExportService.MaxSpeed);
         _updatingUi = true;
         Spd05Btn.IsChecked = Math.Abs(_exportSpeed - 0.5) < 0.001;
         Spd10Btn.IsChecked = Math.Abs(_exportSpeed - 1.0) < 0.001;
@@ -1294,8 +1792,39 @@ public partial class MainWindow : Window
         CustomSpeedBox.Text = _exportSpeed.ToString("0.##", CultureInfo.InvariantCulture);
         _updatingUi = false;
 
-        if (_videoInfo != null) VideoPlayer.SpeedRatio = _isTrimMode ? _exportSpeed : 1.0;
+        ApplyPlaybackSpeedChange(prevSpeed);
         UpdateExportEstimate();
+    }
+
+    private void ApplyPlaybackSpeedChange(double previousSpeed)
+    {
+        if (_videoInfo == null) return;
+        if (!_isPlaying)
+        {
+            VideoPlayer.SpeedRatio = GetNativeSpeedRatio();
+            return;
+        }
+
+        bool wantHighSpeed = ShouldUseHighSpeedPlayback();
+        if (wantHighSpeed != _isHighSpeedPlayback)
+        {
+            double curSec = _isHighSpeedPlayback
+                ? _highSpeedAnchorSec + _highSpeedStopwatch.Elapsed.TotalSeconds * previousSpeed
+                : VideoPlayer.Position.TotalSeconds;
+            _currentFrame = TimelineViewportMath.ClampPlayheadFrame(
+                _videoInfo.TimeToFrame(curSec), _isTrimMode, _trimStartFrame, _trimEndFrame, _videoInfo.TotalFrames);
+            StopPlaybackInternal();
+            StartPlaybackInternal();
+        }
+        else if (_isHighSpeedPlayback)
+        {
+            _highSpeedAnchorSec = _highSpeedAnchorSec + _highSpeedStopwatch.Elapsed.TotalSeconds * previousSpeed;
+            _highSpeedStopwatch.Restart();
+        }
+        else
+        {
+            VideoPlayer.SpeedRatio = GetNativeSpeedRatio();
+        }
     }
 
     private void SetMaxSize(double mb)
@@ -1322,8 +1851,10 @@ public partial class MainWindow : Window
     private void CustomSpeedBox_TextChanged(object sender, TextChangedEventArgs e)
     {
         if (_updatingUi) return;
-        if (double.TryParse(CustomSpeedBox.Text.Trim(), NumberStyles.Any, CultureInfo.InvariantCulture, out var spd) && spd >= 0.1 && spd <= 16.0)
+        if (double.TryParse(CustomSpeedBox.Text.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out var spd) &&
+            spd >= VideoExportService.MinSpeed && spd <= VideoExportService.MaxSpeed)
         {
+            double prevSpeed = _exportSpeed;
             _exportSpeed = spd;
             _updatingUi = true;
             Spd05Btn.IsChecked = Math.Abs(spd - 0.5) < 0.001;
@@ -1331,9 +1862,17 @@ public partial class MainWindow : Window
             Spd15Btn.IsChecked = Math.Abs(spd - 1.5) < 0.001;
             Spd20Btn.IsChecked = Math.Abs(spd - 2.0) < 0.001;
             _updatingUi = false;
-            if (_videoInfo != null) VideoPlayer.SpeedRatio = _exportSpeed;
+            ApplyPlaybackSpeedChange(prevSpeed);
             UpdateExportEstimate();
         }
+    }
+
+    private void CustomSpeedBox_LostFocus(object sender, RoutedEventArgs e)
+    {
+        if (_updatingUi) return;
+        _updatingUi = true;
+        CustomSpeedBox.Text = _exportSpeed.ToString("0.##", CultureInfo.InvariantCulture);
+        _updatingUi = false;
     }
 
     private void SizePreset_Click(object sender, RoutedEventArgs e)
@@ -1448,13 +1987,28 @@ public partial class MainWindow : Window
         SettingsService.Current.LastSaveAsFolder = Path.GetDirectoryName(dlg.FileName) ?? SettingsService.Current.LastSaveAsFolder;
         SettingsService.Save();
 
+        bool overwroteOriginal = !string.IsNullOrEmpty(_originalVideoPath) &&
+            string.Equals(Path.GetFullPath(dlg.FileName), Path.GetFullPath(_originalVideoPath), StringComparison.OrdinalIgnoreCase);
+
         var res = await RunExportFlowAsync(dlg.FileName);
         if (res.Success)
         {
-            _lastAppliedStartFrame = _trimStartFrame;
-            _lastAppliedEndFrame = _trimEndFrame;
-            _lastAppliedSpeed = _exportSpeed;
-            _lastAppliedMaxSizeMb = _maxSizeMb;
+            if (overwroteOriginal)
+            {
+                SetSpeed(1.0);
+                SetMaxSize(0);
+                _lastAppliedStartFrame = 0;
+                _lastAppliedEndFrame = Math.Max(0, (_originalVideoInfo?.TotalFrames ?? 1) - 1);
+                _lastAppliedSpeed = 1.0;
+                _lastAppliedMaxSizeMb = 0;
+            }
+            else
+            {
+                _lastAppliedStartFrame = _trimStartFrame;
+                _lastAppliedEndFrame = _trimEndFrame;
+                _lastAppliedSpeed = _exportSpeed;
+                _lastAppliedMaxSizeMb = _maxSizeMb;
+            }
             _hasUnsavedVideoEdits = false;
             ShowToast($"{res.Message} → {Path.GetFileName(dlg.FileName)}");
             return true;
@@ -1718,7 +2272,7 @@ public partial class MainWindow : Window
         if (_updatingUi) return;
         if (SnippingModeComboBox.SelectedItem is ComboBoxItem ci && int.TryParse(ci.Tag?.ToString(), out int mode))
         {
-            SettingsService.Current.CaptureMode = mode;
+            SettingsService.Current.SetActiveCaptureMode(SettingsService.Current.IsRecordingMode, mode);
             SettingsService.Save();
         }
     }
@@ -1821,16 +2375,24 @@ public partial class MainWindow : Window
             };
             if (imgDlg.ShowDialog(this) == true)
             {
-                var finalBmp = RenderAnnotatedScreenshot();
-                ScreenshotService.SavePng(finalBmp, imgDlg.FileName);
-                _currentScreenshotPath = imgDlg.FileName;
-                _savedInkAnchor = _inkUndoStack.Count > 0 ? _inkUndoStack.Peek() : null;
-                _hasUnsavedScreenshotEdits = false;
-                MenuShowCurrentFile.IsEnabled = true;
-                SettingsService.Current.LastSaveAsFolder = Path.GetDirectoryName(imgDlg.FileName) ?? SettingsService.Current.LastSaveAsFolder;
-                SettingsService.Save();
-                ShowToast($"已儲存：{Path.GetFileName(imgDlg.FileName)}");
-                return true;
+                try
+                {
+                    var finalBmp = RenderAnnotatedScreenshot();
+                    ScreenshotService.SavePng(finalBmp, imgDlg.FileName);
+                    _currentScreenshotPath = imgDlg.FileName;
+                    _savedInkAnchor = _inkUndoStack.Count > 0 ? _inkUndoStack.Peek() : null;
+                    _hasUnsavedScreenshotEdits = false;
+                    MenuShowCurrentFile.IsEnabled = true;
+                    SettingsService.Current.LastSaveAsFolder = Path.GetDirectoryName(imgDlg.FileName) ?? SettingsService.Current.LastSaveAsFolder;
+                    SettingsService.Save();
+                    ShowToast($"已儲存：{Path.GetFileName(imgDlg.FileName)}");
+                    return true;
+                }
+                catch (Exception ex)
+                {
+                    MessageBox.Show($"儲存截圖失敗：{ex.Message}", "儲存失敗", MessageBoxButton.OK, MessageBoxImage.Warning);
+                    return false;
+                }
             }
             return false;
         }
@@ -2118,7 +2680,37 @@ public partial class MainWindow : Window
         if (ctrl && e.Key == Key.N) { e.Handled = true; NewRecordBtn_Click(this, new RoutedEventArgs()); return; }
         if (ctrl && e.Key == Key.O) { e.Handled = true; OpenFileBtn_Click(this, new RoutedEventArgs()); return; }
         if (ctrl && e.Key == Key.S) { e.Handled = true; SaveAsBtn_Click(this, new RoutedEventArgs()); return; }
-        if (ctrl && (e.Key == Key.D0 || e.Key == Key.NumPad0) && _isTrimMode) { e.Handled = true; ResetTimelineZoom(); UpdateTimelineVisuals(); return; }
+        if (ctrl && (e.Key == Key.D0 || e.Key == Key.NumPad0))
+        {
+            if (_isTrimMode && _timelineZoom > 1.001)
+            {
+                e.Handled = true;
+                ResetTimelineZoom();
+                UpdateTimelineVisuals();
+                return;
+            }
+            if (!_isShowingScreenshot && _videoInfo != null && _videoPreviewZoom > 1.001)
+            {
+                e.Handled = true;
+                ResetVideoPreviewZoom();
+                return;
+            }
+        }
+        if (ctrl && !_isShowingScreenshot && _videoInfo != null)
+        {
+            if (e.Key == Key.Add || e.Key == Key.OemPlus)
+            {
+                e.Handled = true;
+                StepVideoPreviewZoom(zoomIn: true);
+                return;
+            }
+            if (e.Key == Key.Subtract || e.Key == Key.OemMinus)
+            {
+                e.Handled = true;
+                StepVideoPreviewZoom(zoomIn: false);
+                return;
+            }
+        }
         if (ctrl && e.Key == Key.C) { e.Handled = true; CopyBtn_Click(this, new RoutedEventArgs()); return; }
         if (ctrl && e.Key == Key.Z && _isShowingScreenshot) { e.Handled = true; UndoInkBtn_Click(this, new RoutedEventArgs()); return; }
         if (ctrl && e.Key == Key.Y && _isShowingScreenshot) { e.Handled = true; RedoInkBtn_Click(this, new RoutedEventArgs()); return; }
