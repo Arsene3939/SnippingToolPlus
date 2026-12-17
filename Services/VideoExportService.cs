@@ -98,12 +98,22 @@ public static class VideoExportService
                 ? $"trim=start={startStr}:end={endStr},setpts={ptsFactor}*(PTS-STARTPTS),fps={fpsStr},scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p"
                 : $"trim=start={startStr}:end={endStr},setpts=PTS-STARTPTS,scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p";
 
+            double clampedVol = Math.Clamp(opt.AudioVolume, 0.0, 1.0);
+            bool includeAudio = opt.HasAudio && !opt.MuteAudio && (int)Math.Round(clampedVol * 100.0) > 0;
+
             string af = "";
-            if (opt.HasAudio)
+            if (includeAudio)
             {
-                af = Math.Abs(speed - 1.0) > 0.001
-                    ? $"atrim=start={startStr}:end={endStr},asetpts=PTS-STARTPTS,{BuildAtempoChain(speed)}"
-                    : $"atrim=start={startStr}:end={endStr},asetpts=PTS-STARTPTS";
+                var afParts = new List<string>
+                {
+                    $"atrim=start={startStr}:end={endStr}",
+                    "asetpts=PTS-STARTPTS"
+                };
+                if (Math.Abs(speed - 1.0) > 0.001)
+                    afParts.Add(BuildAtempoChain(speed));
+                if (Math.Abs(clampedVol - 1.0) > 0.001)
+                    afParts.Add($"volume={clampedVol.ToString("F4", CultureInfo.InvariantCulture)}");
+                af = string.Join(",", afParts);
             }
 
             // Case 1: No file size cap -> single-pass fast high-quality encode (NVENC with automatic libx264 fallback)
@@ -118,7 +128,7 @@ public static class VideoExportService
                     var sb = new StringBuilder();
                     sb.Append($"-y -hide_banner -loglevel error -progress pipe:1 ");
                     sb.Append($"-i \"{opt.InputPath}\" -map 0:v:0 -vf \"{vf}\" ");
-                    if (opt.HasAudio)
+                    if (includeAudio)
                         sb.Append($"-map 0:a:0? -af \"{af}\" -c:a aac -b:a 192k ");
                     else
                         sb.Append("-an ");
@@ -158,7 +168,7 @@ public static class VideoExportService
                 double totalKbps = (totalBits / outDur) / 1000.0;
 
                 int audioKbps = 0;
-                if (opt.HasAudio)
+                if (includeAudio)
                 {
                     if (totalKbps > 1500) audioKbps = 128;
                     else if (totalKbps > 600) audioKbps = 96;
@@ -191,7 +201,7 @@ public static class VideoExportService
                     p2.Append($"-i \"{opt.InputPath}\" -map 0:v:0 -vf \"{vf}\" ");
                     p2.Append($"-c:v libx264 -preset medium -b:v {videoKbps}k -maxrate {maxrateKbps}k -bufsize {bufsizeKbps}k ");
                     p2.Append($"-g {gop} -r {fpsStr} -pass 2 -passlogfile \"{passLog}\" ");
-                    if (opt.HasAudio)
+                    if (includeAudio)
                         p2.Append($"-map 0:a:0? -af \"{af}\" -c:a aac -b:a {audioKbps}k ");
                     else
                         p2.Append("-an ");

@@ -7,7 +7,8 @@
         Topmost="True"
         ShowInTaskbar="False"
         ResizeMode="NoResize"
-        PreviewKeyDown="Window_PreviewKeyDown">
+        PreviewKeyDown="Window_PreviewKeyDown"
+        PreviewMouseWheel="Window_PreviewMouseWheel">
 
     <Grid x:Name="RootGrid" Background="#01000000"
           MouseLeftButtonDown="RootGrid_MouseLeftButtonDown"
@@ -65,6 +66,65 @@
             <Border x:Name="H_BL" Width="14" Height="14" CornerRadius="3" Background="White" BorderBrush="{StaticResource AccentBrush}" BorderThickness="1.5" Cursor="SizeNESW" Visibility="Collapsed" Tag="BL"/>
             <Border x:Name="H_BC" Width="22" Height="7"  CornerRadius="3" Background="White" BorderBrush="{StaticResource AccentBrush}" BorderThickness="1"   Cursor="SizeNS"   Visibility="Collapsed" Tag="BC"/>
             <Border x:Name="H_BR" Width="14" Height="14" CornerRadius="3" Background="White" BorderBrush="{StaticResource AccentBrush}" BorderThickness="1.5" Cursor="SizeNWSE" Visibility="Collapsed" Tag="BR"/>
+
+            <!-- OCR Scanning Colorful Glow & Shimmer Effect (Windows 11 Text Extractor parity) -->
+            <Border x:Name="OcrScanningBorder" Visibility="Collapsed" IsHitTestVisible="False"
+                    CornerRadius="4" BorderThickness="3" ClipToBounds="True">
+                <Border.BorderBrush>
+                    <LinearGradientBrush x:Name="OcrScanBorderBrush" StartPoint="0,0" EndPoint="1,1">
+                        <LinearGradientBrush.RelativeTransform>
+                            <RotateTransform x:Name="OcrScanBorderRotate" CenterX="0.5" CenterY="0.5" Angle="0"/>
+                        </LinearGradientBrush.RelativeTransform>
+                        <GradientStop Color="#FF60CDFF" Offset="0.0"/>
+                        <GradientStop Color="#FFA855F7" Offset="0.33"/>
+                        <GradientStop Color="#FFEC4899" Offset="0.66"/>
+                        <GradientStop Color="#FF38BDF8" Offset="1.0"/>
+                    </LinearGradientBrush>
+                </Border.BorderBrush>
+                <Border.Effect>
+                    <DropShadowEffect Color="#FFA855F7" BlurRadius="22" ShadowDepth="0" Opacity="0.85"/>
+                </Border.Effect>
+                <Rectangle x:Name="OcrScanShimmerRect" IsHitTestVisible="False" Opacity="0.36">
+                    <Rectangle.Fill>
+                        <LinearGradientBrush StartPoint="0,0" EndPoint="1,0.35">
+                            <LinearGradientBrush.RelativeTransform>
+                                <TranslateTransform x:Name="OcrScanShimmerTranslate" X="-1.2"/>
+                            </LinearGradientBrush.RelativeTransform>
+                            <GradientStop Color="#0060CDFF" Offset="0.0"/>
+                            <GradientStop Color="#8860CDFF" Offset="0.28"/>
+                            <GradientStop Color="#99A855F7" Offset="0.50"/>
+                            <GradientStop Color="#88EC4899" Offset="0.72"/>
+                            <GradientStop Color="#00EC4899" Offset="1.0"/>
+                        </LinearGradientBrush>
+                    </Rectangle.Fill>
+                </Rectangle>
+            </Border>
+
+            <!-- OCR Recognized Text Overlay (rounded-rect highlights + drag marquee) -->
+            <Canvas x:Name="OcrOverlayCanvas" Visibility="Collapsed">
+                <Rectangle x:Name="OcrRegionDimRect" Fill="#48000000" IsHitTestVisible="False"/>
+                <Canvas x:Name="OcrBoxesHost"/>
+                <Rectangle x:Name="OcrDragMarquee" Visibility="Collapsed" IsHitTestVisible="False"
+                           Fill="#300078D4" Stroke="#FF60CDFF" StrokeThickness="1.2" RadiusX="2" RadiusY="2"/>
+            </Canvas>
+
+            <!-- Floating Copy Pill right below selected OCR text -->
+            <Border x:Name="OcrSelectionCopyPill" Visibility="Collapsed"
+                    Background="{StaticResource AcrylicPillBrush}"
+                    BorderBrush="{StaticResource BorderStrongBrush}" BorderThickness="1"
+                    CornerRadius="6" Padding="4">
+                <Border.Effect>
+                    <DropShadowEffect BlurRadius="16" ShadowDepth="4" Opacity="0.55" Color="Black"/>
+                </Border.Effect>
+                <Button x:Name="OcrCopySelectedBtn" Style="{StaticResource AppBarIconButton}"
+                        Height="28" Padding="10,0" Click="OcrCopySelectedBtn_Click"
+                        ToolTip="複製反白選取的文字 (Ctrl+C)">
+                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                        <TextBlock Text="&#xE8C8;" FontFamily="{StaticResource IconFont}" FontSize="13" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                        <TextBlock Text="複製文字" FontSize="12.5" VerticalAlignment="Center"/>
+                    </StackPanel>
+                </Button>
+            </Border>
         </Canvas>
 
         <!-- ==================== TOP FLOATING OVERLAY TOOLBAR (ScreenshotOverlayToolbar / RecordingOverlayToolbar) ==================== -->
@@ -136,6 +196,24 @@
                                 <TextBlock Text="快速標記" FontSize="12.5" VerticalAlignment="Center"/>
                             </StackPanel>
                         </ToggleButton>
+
+                        <Border Width="1" Height="20" Background="{StaticResource BorderSubtleBrush}" Margin="6,0,4,0"/>
+
+                        <!-- Native Text Extractor button -->
+                        <Button x:Name="TextExtractorModeBtn" Style="{StaticResource AppBarIconButton}"
+                                Height="32" MinWidth="34" Padding="8,0" Margin="2,0"
+                                Click="TextExtractorModeBtn_Click"
+                                ToolTip="文字擷取器：框選畫面辨識並反白選取文字 (OneOCR / Windows OCR)">
+                            <TextBlock Text="&#xE8D2;" FontFamily="{StaticResource IconFont}" FontSize="15" VerticalAlignment="Center"/>
+                        </Button>
+
+                        <!-- Native Color Picker button -->
+                        <Button x:Name="ColorPickerModeBtn" Style="{StaticResource AppBarIconButton}"
+                                Height="32" MinWidth="34" Padding="8,0" Margin="2,0,0,0"
+                                Click="ColorPickerModeBtn_Click"
+                                ToolTip="色彩選擇器：吸取螢幕任意像素的 HEX / RGB / HSL 色碼">
+                            <TextBlock Text="&#xEF3C;" FontFamily="{StaticResource IconFont}" FontSize="15" VerticalAlignment="Center"/>
+                        </Button>
                     </StackPanel>
 
                     <!-- 3. Recording-only controls -->
@@ -382,6 +460,135 @@
                                 </ContextMenu>
                             </Button.ContextMenu>
                         </Button>
+                    </StackPanel>
+                </Border>
+            </StackPanel>
+
+            <!-- ==================== TEXT EXTRACTOR FLOATING TOOLBAR (native Windows 11 Snipping Tool parity) ==================== -->
+            <Border x:Name="TextExtractorToolbar" Visibility="Collapsed"
+                    Background="{StaticResource AcrylicPillBrush}"
+                    BorderBrush="{StaticResource BorderStrongBrush}"
+                    BorderThickness="1" CornerRadius="8" Padding="8,6">
+                <Border.Effect>
+                    <DropShadowEffect BlurRadius="24" ShadowDepth="6" Opacity="0.55" Color="Black"/>
+                </Border.Effect>
+                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                    <Button x:Name="TeBackBtn" Style="{StaticResource AppBarIconButton}"
+                            Height="32" MinWidth="32" Padding="0" Click="TeBackBtn_Click" ToolTip="返回一般擷取">
+                        <TextBlock Text="&#xE72B;" FontFamily="{StaticResource IconFont}" FontSize="13"/>
+                    </Button>
+
+                    <Border Width="1" Height="20" Background="{StaticResource BorderSubtleBrush}" Margin="6,0"/>
+
+                    <Button x:Name="TeCopyAllBtn" Style="{StaticResource AppBarIconButton}"
+                            Height="32" Padding="10,0" Click="TeCopyAllBtn_Click"
+                            ToolTip="複製全部辨識文字（尚未框選時會辨識目前螢幕）">
+                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                            <TextBlock Text="&#xE8C8;" FontFamily="{StaticResource IconFont}" FontSize="14" VerticalAlignment="Center" Margin="0,0,7,0"/>
+                            <TextBlock x:Name="TeCopyAllLabel" Text="複製所有文字" FontSize="12.5" VerticalAlignment="Center"/>
+                        </StackPanel>
+                    </Button>
+
+                    <Button x:Name="TeMoreBtn" Style="{StaticResource AppBarIconButton}"
+                            Height="32" MinWidth="32" Padding="0" Margin="4,0,0,0"
+                            Click="TeMoreBtn_Click" ToolTip="文字擷取偏好設定">
+                        <TextBlock Text="&#xE712;" FontFamily="{StaticResource IconFont}" FontSize="14"/>
+                        <Button.ContextMenu>
+                            <ContextMenu x:Name="TeMoreMenu" Style="{StaticResource WinUIContextMenu}">
+                                <MenuItem x:Name="TeAutoCopyMenuItem" Header="自動複製所有文字"
+                                          IsCheckable="True" Style="{StaticResource WinUIMenuItem}"
+                                          Click="TePreferenceMenuItem_Click"/>
+                                <MenuItem x:Name="TeRemoveLineBreaksMenuItem" Header="移除換行符號"
+                                          IsCheckable="True" Style="{StaticResource WinUIMenuItem}"
+                                          Click="TePreferenceMenuItem_Click"/>
+                            </ContextMenu>
+                        </Button.ContextMenu>
+                    </Button>
+
+                    <Border Width="1" Height="20" Background="{StaticResource BorderSubtleBrush}" Margin="6,0"/>
+
+                    <Button x:Name="TeCloseBtn" Style="{StaticResource AppBarIconButton}"
+                            Height="32" MinWidth="32" Padding="0" Click="CancelBtn_Click" ToolTip="關閉 (Esc)">
+                        <TextBlock Text="&#xE711;" FontFamily="{StaticResource IconFont}" FontSize="12"/>
+                    </Button>
+                </StackPanel>
+            </Border>
+
+            <!-- ==================== COLOR PICKER FLOATING TOOLBAR ==================== -->
+            <Border x:Name="ColorPickerToolbar" Visibility="Collapsed"
+                    Background="{StaticResource AcrylicPillBrush}"
+                    BorderBrush="{StaticResource BorderStrongBrush}"
+                    BorderThickness="1" CornerRadius="8" Padding="8,6">
+                <Border.Effect>
+                    <DropShadowEffect BlurRadius="24" ShadowDepth="6" Opacity="0.55" Color="Black"/>
+                </Border.Effect>
+                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                    <Button x:Name="CpBackBtn" Style="{StaticResource AppBarIconButton}"
+                            Height="32" MinWidth="32" Padding="0" Click="CpBackBtn_Click" ToolTip="返回一般擷取">
+                        <TextBlock Text="&#xE72B;" FontFamily="{StaticResource IconFont}" FontSize="13"/>
+                    </Button>
+
+                    <Border Width="1" Height="20" Background="{StaticResource BorderSubtleBrush}" Margin="6,0"/>
+
+                    <ComboBox x:Name="CpFormatComboBox" Style="{StaticResource WinUIComboBox}"
+                              Width="84" Height="32"
+                              SelectionChanged="CpFormatComboBox_SelectionChanged"
+                              ToolTip="色碼格式（也可用滑鼠滾輪快速切換）">
+                        <ComboBoxItem Content="HEX" Tag="HEX"/>
+                        <ComboBoxItem Content="RGB" Tag="RGB"/>
+                        <ComboBoxItem Content="HSL" Tag="HSL"/>
+                    </ComboBox>
+
+                    <Border Background="#FF242424" BorderBrush="{StaticResource BorderSubtleBrush}"
+                            BorderThickness="1" CornerRadius="5" Padding="8,4" Margin="8,0,0,0" VerticalAlignment="Center">
+                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                            <Border x:Name="CpToolbarSwatch" Width="16" Height="16" CornerRadius="3"
+                                    Background="#FFFFFFFF" BorderBrush="#80FFFFFF" BorderThickness="1" Margin="0,0,8,0"/>
+                            <TextBlock x:Name="CpToolbarColorText" Text="#FFFFFF" FontFamily="{StaticResource MonoFont}"
+                                       FontSize="12.5" Foreground="{StaticResource TextPrimaryBrush}" VerticalAlignment="Center" MinWidth="68"/>
+                        </StackPanel>
+                    </Border>
+
+                    <Border Width="1" Height="20" Background="{StaticResource BorderSubtleBrush}" Margin="8,0,6,0"/>
+
+                    <Button x:Name="CpCloseBtn" Style="{StaticResource AppBarIconButton}"
+                            Height="32" MinWidth="32" Padding="0" Click="CancelBtn_Click" ToolTip="關閉 (Esc)">
+                        <TextBlock Text="&#xE711;" FontFamily="{StaticResource IconFont}" FontSize="12"/>
+                    </Button>
+                </StackPanel>
+            </Border>
+
+            <!-- ==================== COLOR PICKER MAGNIFIER LOUPE ==================== -->
+            <StackPanel x:Name="ColorPickerLoupe" Visibility="Collapsed" IsHitTestVisible="False">
+                <Border Width="118" Height="118" CornerRadius="59"
+                        Background="#FF1C1C1C" BorderBrush="{StaticResource BorderStrongBrush}" BorderThickness="2"
+                        HorizontalAlignment="Center">
+                    <Border.Effect>
+                        <DropShadowEffect BlurRadius="18" ShadowDepth="4" Opacity="0.65" Color="Black"/>
+                    </Border.Effect>
+                    <Grid ClipToBounds="True">
+                        <Grid.Clip>
+                            <EllipseGeometry Center="57,57" RadiusX="57" RadiusY="57"/>
+                        </Grid.Clip>
+                        <Image x:Name="CpLoupeImage" Width="114" Height="114" Stretch="Fill"
+                               RenderOptions.BitmapScalingMode="NearestNeighbor"/>
+                        <!-- Center pixel reticle -->
+                        <Border Width="12" Height="12" HorizontalAlignment="Center" VerticalAlignment="Center"
+                                BorderBrush="#FFFFFFFF" BorderThickness="1.5" Background="Transparent">
+                            <Border BorderBrush="#CC000000" BorderThickness="1"/>
+                        </Border>
+                    </Grid>
+                </Border>
+                <Border Background="{StaticResource AcrylicPillBrush}" BorderBrush="{StaticResource BorderStrongBrush}"
+                        BorderThickness="1" CornerRadius="6" Padding="8,4" Margin="0,6,0,0" HorizontalAlignment="Center">
+                    <Border.Effect>
+                        <DropShadowEffect BlurRadius="12" ShadowDepth="3" Opacity="0.55" Color="Black"/>
+                    </Border.Effect>
+                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                        <Border x:Name="CpLoupeSwatch" Width="14" Height="14" CornerRadius="3"
+                                Background="#FFFFFFFF" BorderBrush="#80FFFFFF" BorderThickness="1" Margin="0,0,7,0"/>
+                        <TextBlock x:Name="CpLoupeText" Text="#FFFFFF" FontFamily="{StaticResource MonoFont}"
+                                   FontSize="12" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}" VerticalAlignment="Center"/>
                     </StackPanel>
                 </Border>
             </StackPanel>

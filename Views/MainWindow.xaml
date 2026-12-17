@@ -224,6 +224,17 @@
                         <Button Style="{StaticResource AppBarIconButton}" MinWidth="30" Padding="0" Click="ClearInkBtn_Click" ToolTip="清除所有筆跡">
                             <TextBlock Text="&#xE74D;" FontFamily="{StaticResource IconFont}" FontSize="14"/>
                         </Button>
+
+                        <Border Width="1" Height="18" Background="{StaticResource BorderSubtleBrush}" Margin="6,0"/>
+
+                        <ToggleButton x:Name="TextOcrToggleBtn" Style="{StaticResource SubtleIconToggleButton}"
+                                      MinWidth="0" Padding="8,0" Click="TextOcrToggleBtn_Click"
+                                      ToolTip="擷取文字 (OCR：OneOCR 優先，Win10 自動退回 Windows OCR)">
+                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                <TextBlock Text="&#xE8D2;" FontFamily="{StaticResource IconFont}" FontSize="14" VerticalAlignment="Center" Margin="0,0,5,0"/>
+                                <TextBlock Text="擷取文字" FontSize="12.5" VerticalAlignment="Center"/>
+                            </StackPanel>
+                        </ToggleButton>
                     </StackPanel>
 
                     <!-- PlaybackViewRightTools: icon-only Save, Copy, "..." More menu -->
@@ -371,6 +382,9 @@
                             <InkCanvas x:Name="ScreenshotInkCanvas" Background="Transparent"
                                        Width="{Binding ElementName=ScreenshotImage, Path=ActualWidth}"
                                        Height="{Binding ElementName=ScreenshotImage, Path=ActualHeight}"/>
+                            <Canvas x:Name="ScreenshotOcrCanvas" Visibility="Collapsed" Background="#28000000"
+                                    Width="{Binding ElementName=ScreenshotImage, Path=ActualWidth}"
+                                    Height="{Binding ElementName=ScreenshotImage, Path=ActualHeight}"/>
                         </Grid>
                     </Viewbox>
 
@@ -379,6 +393,61 @@
                             BorderThickness="1" CornerRadius="4" Padding="8,3" IsHitTestVisible="False">
                         <TextBlock x:Name="ScreenshotInfoHudText" Text="" FontFamily="{StaticResource MonoFont}"
                                    FontSize="11" Foreground="{StaticResource TextSecondaryBrush}"/>
+                    </Border>
+
+                    <!-- Floating OCR Text Actions Banner -->
+                    <Border x:Name="OcrToolbarBanner" Visibility="Collapsed"
+                            HorizontalAlignment="Left" VerticalAlignment="Top"
+                            Background="{StaticResource AcrylicPillBrush}" BorderBrush="{StaticResource BorderStrongBrush}"
+                            BorderThickness="1" CornerRadius="8" Padding="10,6">
+                        <Border.Effect>
+                            <DropShadowEffect BlurRadius="16" ShadowDepth="4" Opacity="0.5" Color="Black"/>
+                        </Border.Effect>
+                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                            <TextBlock x:Name="OcrStatusText" Text="正在辨識文字..." FontSize="12.5"
+                                       Foreground="{StaticResource TextPrimaryBrush}" VerticalAlignment="Center" Margin="0,0,10,0"/>
+                            <Border x:Name="OcrEngineBadge" Visibility="Collapsed" Background="#FF2B2B2B"
+                                    BorderBrush="{StaticResource BorderSubtleBrush}" BorderThickness="1"
+                                    CornerRadius="4" Padding="6,2" Margin="0,0,8,0" VerticalAlignment="Center">
+                                <TextBlock x:Name="OcrEngineBadgeText" Text="" FontFamily="{StaticResource MonoFont}"
+                                           FontSize="10.5" Foreground="{StaticResource AccentBrush}"/>
+                            </Border>
+                            <Button x:Name="OcrCopyAllBtn" Style="{StaticResource WinUIAccentButton}"
+                                    Height="28" Padding="10,0" Margin="0,0,6,0" IsEnabled="False"
+                                    Click="OcrCopyAllBtn_Click" ToolTip="複製辨識到的全部文字">
+                                <TextBlock Text="複製所有文字" FontSize="12"/>
+                            </Button>
+                            <Button x:Name="OcrCloseBtn" Style="{StaticResource AppBarIconButton}"
+                                    Width="28" Height="28" MinWidth="28" Padding="0"
+                                    Click="OcrCloseBtn_Click" ToolTip="關閉文字擷取">
+                                <TextBlock Text="&#xE711;" FontFamily="{StaticResource IconFont}" FontSize="12"/>
+                            </Button>
+                        </StackPanel>
+                    </Border>
+
+                    <!-- Selectable OCR Text Preview Panel -->
+                    <Border x:Name="OcrTextPanel" Visibility="Collapsed"
+                            HorizontalAlignment="Right" VerticalAlignment="Bottom"
+                            MaxWidth="420" MaxHeight="220" Margin="0,0,0,4"
+                            Background="{StaticResource AcrylicPillBrush}" BorderBrush="{StaticResource BorderStrongBrush}"
+                            BorderThickness="1" CornerRadius="8" Padding="10,8">
+                        <Border.Effect>
+                            <DropShadowEffect BlurRadius="16" ShadowDepth="4" Opacity="0.5" Color="Black"/>
+                        </Border.Effect>
+                        <Grid>
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="*"/>
+                            </Grid.RowDefinitions>
+                            <TextBlock Grid.Row="0" Text="辨識結果（可直接選取複製，或點擊圖片上的文字框）"
+                                       FontSize="11" Foreground="{StaticResource TextSecondaryBrush}" Margin="0,0,0,6"/>
+                            <TextBox x:Name="OcrResultTextBox" Grid.Row="1"
+                                     IsReadOnly="True" TextWrapping="Wrap" AcceptsReturn="True"
+                                     VerticalScrollBarVisibility="Auto"
+                                     Background="#FF1C1C1C" Foreground="{StaticResource TextPrimaryBrush}"
+                                     BorderBrush="{StaticResource BorderSubtleBrush}" BorderThickness="1"
+                                     Padding="6,4" FontSize="12.5" MinWidth="260" MinHeight="64"/>
+                        </Grid>
                     </Border>
                 </Grid>
 
@@ -637,7 +706,10 @@
                                                     <TextBlock x:Name="FlyoutMuteIcon" Text="&#xE767;" FontFamily="{StaticResource IconFont}" FontSize="14"/>
                                                 </Button>
                                                 <Slider x:Name="VolumeSlider" Width="110" Minimum="0" Maximum="1" Value="1"
-                                                        VerticalAlignment="Center" Margin="6,0,4,0" ValueChanged="VolumeSlider_ValueChanged"/>
+                                                        VerticalAlignment="Center" Margin="6,0,6,0" ValueChanged="VolumeSlider_ValueChanged"/>
+                                                <TextBlock x:Name="VolumePercentText" Text="100%" Width="36" TextAlignment="Right"
+                                                           FontFamily="{StaticResource MonoFont}" FontSize="11.5"
+                                                           Foreground="{StaticResource TextSecondaryBrush}" VerticalAlignment="Center"/>
                                             </StackPanel>
                                         </Border>
                                     </Popup>

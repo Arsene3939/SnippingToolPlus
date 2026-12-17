@@ -71,6 +71,8 @@ public partial class MainWindow : Window
     private CancellationTokenSource? _filmstripCts;
     private CancellationTokenSource? _exportCts;
     private CancellationTokenSource? _proxyCts;
+    private CancellationTokenSource? _ocrCts;
+    private OcrRecognitionResult? _lastOcrResult;
 
     private string _playbackProxyPath = "";
     private string _playbackProxySourcePath = "";
@@ -211,6 +213,7 @@ public partial class MainWindow : Window
         CloseVideoPlayerInternal();
         ResetVideoPreviewZoom();
 
+        ExitOcrMode();
         _isShowingScreenshot = true;
         _currentScreenshot = bmp;
         _currentScreenshotPath = existingPath ?? "";
@@ -297,6 +300,7 @@ public partial class MainWindow : Window
         // Close Settings & Screenshot view if open
         SettingsFullPage.Visibility = Visibility.Collapsed;
         MainContentPage.Visibility = Visibility.Visible;
+        ExitOcrMode();
         _isShowingScreenshot = false;
         ScreenshotStageGrid.Visibility = Visibility.Collapsed;
         AnnotationToolbar.Visibility = Visibility.Collapsed;
@@ -1915,21 +1919,36 @@ public partial class MainWindow : Window
         TrimBarSummaryText.Text = $"選取 {FormatTimeMs(_videoInfo.FrameToTime(_trimStartFrame))} – {FormatTimeMs(_videoInfo.FrameToTime(_trimEndFrame))}（{selDur:F2} 秒 / {selFrames} 幀）";
     }
 
+    private (bool includeAudio, int volumePercent, string label) GetCurrentExportAudioState(bool sourceHasAudio)
+    {
+        if (!sourceHasAudio)
+            return (false, 0, "無音訊");
+
+        double vol = VolumeSlider != null ? Math.Clamp(VolumeSlider.Value, 0.0, 1.0) : 1.0;
+        int volPct = (int)Math.Round(vol * 100.0);
+        if (_isMuted || volPct == 0)
+            return (false, 0, "音量：靜音");
+
+        return (true, volPct, $"音量：{volPct}%");
+    }
+
     private void UpdateExportEstimate()
     {
-        if (_videoInfo == null) return;
+        if (_videoInfo == null || ExportEstimateText == null) return;
         int selFrames = Math.Max(1, _trimEndFrame - _trimStartFrame + 1);
         double selDur = Math.Max(0.02, selFrames / _videoInfo.Fps);
 
-        var (outDur, vKbps, aKbps) = VideoExportService.EstimateOutput(selDur, _exportSpeed, _maxSizeMb, _videoInfo.HasAudio);
+        var (includeAudio, _, volLabel) = GetCurrentExportAudioState(_videoInfo.HasAudio);
+        var (outDur, vKbps, aKbps) = VideoExportService.EstimateOutput(selDur, _exportSpeed, _maxSizeMb, includeAudio);
         if (_maxSizeMb <= 0)
         {
-            ExportEstimateText.Text = $"預估輸出：{outDur:F2} 秒 · {_exportSpeed:0.##}x · {_videoInfo.Fps:F0} fps 高品質輸出";
+            ExportEstimateText.Text = $"預估輸出：{outDur:F2} 秒 · {_exportSpeed:0.##}x · {_videoInfo.Fps:F0} fps 高品質輸出 · {volLabel}";
         }
         else
         {
             string brText = vKbps >= 1000 ? $"{vKbps / 1000.0:F2} Mbps" : $"{vKbps} kbps";
-            ExportEstimateText.Text = $"預估輸出：{outDur:F2} 秒 · 2-Pass 嚴格上限 ≤ {_maxSizeMb:0.##} MB（視訊 ~{brText} + 音訊 {aKbps}k）";
+            string audioPart = includeAudio ? $" + 音訊 {aKbps}k" : "（靜音）";
+            ExportEstimateText.Text = $"預估輸出：{outDur:F2} 秒 · 2-Pass 嚴格上限 ≤ {_maxSizeMb:0.##} MB（視訊 ~{brText}{audioPart}） · {volLabel}";
         }
     }
 
@@ -2034,6 +2053,7 @@ public partial class MainWindow : Window
         double endSec = Math.Min(srcInfo.DurationSeconds, (_trimEndFrame + 1) / srcInfo.Fps);
         if (endSec <= startSec) endSec = Math.Min(srcInfo.DurationSeconds, startSec + srcInfo.FrameDurationMs / 1000.0);
 
+        var (_, _, volLabel) = GetCurrentExportAudioState(srcInfo.HasAudio);
         var opt = new ExportOptions
         {
             InputPath = _originalVideoPath, // Always render from original untrimmed source (non-destructive)
@@ -2044,14 +2064,16 @@ public partial class MainWindow : Window
             Speed = _exportSpeed,
             MaxSizeMb = _maxSizeMb,
             HasAudio = srcInfo.HasAudio,
-            PreferNvenc = SettingsService.Current.PreferHardwareEncoding
+            PreferNvenc = SettingsService.Current.PreferHardwareEncoding,
+            AudioVolume = VolumeSlider != null ? Math.Clamp(VolumeSlider.Value, 0.0, 1.0) : 1.0,
+            MuteAudio = _isMuted
         };
 
         _exportCts = new CancellationTokenSource();
         ExportOverlay.Visibility = Visibility.Visible;
         ExportProgressBar.Value = 0;
         ExportStatusText.Text = "正在處理影片...";
-        ExportDetailText.Text = $"{FormatTimeMs(startSec)} – {FormatTimeMs(endSec)} · {_exportSpeed:0.##}x" +
+        ExportDetailText.Text = $"{FormatTimeMs(startSec)} – {FormatTimeMs(endSec)} · {_exportSpeed:0.##}x · {volLabel}" +
                                 (_maxSizeMb > 0 ? $" · 上限 {_maxSizeMb:0.##} MB" : "");
 
         var prog = new Progress<(double pct, string status)>(p =>
@@ -2475,20 +2497,192 @@ public partial class MainWindow : Window
         _isMuted = !_isMuted;
         VideoPlayer.IsMuted = _isMuted;
         UpdateVolumeGlyphs();
+        UpdateExportEstimate();
     }
 
     private void VolumeSlider_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
     {
         if (VideoPlayer != null) VideoPlayer.Volume = e.NewValue;
         UpdateVolumeGlyphs();
+        UpdateExportEstimate();
     }
 
     private void UpdateVolumeGlyphs()
     {
         if (VolumeIcon == null || FlyoutMuteIcon == null) return;
-        string g = (_isMuted || VolumeSlider.Value <= 0.001) ? "\uE74F" : "\uE767";
+        double vol = VolumeSlider != null ? Math.Clamp(VolumeSlider.Value, 0.0, 1.0) : 1.0;
+        bool muted = _isMuted || (int)Math.Round(vol * 100.0) == 0;
+        string g = muted ? "\uE74F" : "\uE767";
         VolumeIcon.Text = g;
         FlyoutMuteIcon.Text = g;
+        if (VolumePercentText != null)
+        {
+            VolumePercentText.Text = muted ? "靜音" : $"{(int)Math.Round(vol * 100.0)}%";
+        }
+    }
+
+    // ==================== OCR / TEXT ACTIONS ====================
+
+    private async void TextOcrToggleBtn_Click(object sender, RoutedEventArgs e)
+    {
+        if (TextOcrToggleBtn.IsChecked != true)
+        {
+            ExitOcrMode();
+            return;
+        }
+
+        if (!_isShowingScreenshot || _currentScreenshot == null)
+        {
+            TextOcrToggleBtn.IsChecked = false;
+            return;
+        }
+
+        try { _ocrCts?.Cancel(); _ocrCts?.Dispose(); } catch { }
+        _ocrCts = new CancellationTokenSource();
+        var ct = _ocrCts.Token;
+
+        OcrToolbarBanner.Visibility = Visibility.Visible;
+        OcrEngineBadge.Visibility = Visibility.Collapsed;
+        OcrCopyAllBtn.IsEnabled = false;
+        OcrStatusText.Text = "正在辨識文字...";
+        OcrTextPanel.Visibility = Visibility.Collapsed;
+        ScreenshotOcrCanvas.Children.Clear();
+        ScreenshotOcrCanvas.Visibility = Visibility.Visible;
+        ScreenshotInkCanvas.IsHitTestVisible = false;
+
+        try
+        {
+            var bmp = RenderAnnotatedScreenshot();
+            var result = await OcrService.RecognizeAsync(bmp, ct);
+            if (ct.IsCancellationRequested || !_isShowingScreenshot || TextOcrToggleBtn.IsChecked != true)
+                return;
+
+            _lastOcrResult = result;
+            OcrEngineBadgeText.Text = result.EngineName;
+            OcrEngineBadge.Visibility = Visibility.Visible;
+
+            if (!result.Success)
+            {
+                OcrStatusText.Text = result.ErrorMessage ?? "文字辨識失敗";
+                OcrCopyAllBtn.IsEnabled = false;
+                return;
+            }
+
+            if (result.Lines.Count == 0 || string.IsNullOrWhiteSpace(result.FullText))
+            {
+                OcrStatusText.Text = "未偵測到文字";
+                OcrCopyAllBtn.IsEnabled = false;
+                return;
+            }
+
+            OcrStatusText.Text = $"已辨識 {result.Lines.Count} 行文字";
+            OcrCopyAllBtn.IsEnabled = true;
+            OcrResultTextBox.Text = result.FullText;
+            OcrTextPanel.Visibility = Visibility.Visible;
+            RenderOcrHighlights(result, bmp.PixelWidth, bmp.PixelHeight);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex)
+        {
+            if (!ct.IsCancellationRequested)
+                OcrStatusText.Text = $"辨識錯誤：{ex.Message}";
+        }
+    }
+
+    private void RenderOcrHighlights(OcrRecognitionResult result, int imgPxW, int imgPxH)
+    {
+        ScreenshotOcrCanvas.Children.Clear();
+        double canvasW = ScreenshotOcrCanvas.ActualWidth > 0 ? ScreenshotOcrCanvas.ActualWidth : ScreenshotImage.ActualWidth;
+        double canvasH = ScreenshotOcrCanvas.ActualHeight > 0 ? ScreenshotOcrCanvas.ActualHeight : ScreenshotImage.ActualHeight;
+        if (imgPxW <= 0 || imgPxH <= 0 || canvasW <= 0 || canvasH <= 0) return;
+
+        double scaleX = canvasW / imgPxW;
+        double scaleY = canvasH / imgPxH;
+
+        var defaultBg = new SolidColorBrush(Color.FromArgb(0x36, 0xFF, 0xFF, 0xFF));
+        var defaultBorder = new SolidColorBrush(Color.FromArgb(0xAA, 0x60, 0xCD, 0xFF));
+        var hoverBg = new SolidColorBrush(Color.FromArgb(0x66, 0x60, 0xCD, 0xFF));
+        var activeBg = new SolidColorBrush(Color.FromArgb(0x88, 0x00, 0x78, 0xD4));
+        defaultBg.Freeze();
+        defaultBorder.Freeze();
+        hoverBg.Freeze();
+        activeBg.Freeze();
+
+        foreach (var line in result.Lines)
+        {
+            if (line.BoundsPx.IsEmpty || line.BoundsPx.Width <= 0 || line.BoundsPx.Height <= 0) continue;
+
+            string lineText = line.Text;
+            var box = new Border
+            {
+                Width = Math.Max(8, line.BoundsPx.Width * scaleX + 4),
+                Height = Math.Max(8, line.BoundsPx.Height * scaleY + 2),
+                Background = defaultBg,
+                BorderBrush = defaultBorder,
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(3),
+                Cursor = Cursors.IBeam,
+                ToolTip = $"{lineText}\n（點擊複製此行）"
+            };
+
+            Canvas.SetLeft(box, Math.Max(0, line.BoundsPx.Left * scaleX - 2));
+            Canvas.SetTop(box, Math.Max(0, line.BoundsPx.Top * scaleY - 1));
+
+            box.MouseEnter += (_, _) =>
+            {
+                if (!ReferenceEquals(box.Background, activeBg))
+                    box.Background = hoverBg;
+            };
+            box.MouseLeave += (_, _) =>
+            {
+                if (!ReferenceEquals(box.Background, activeBg))
+                    box.Background = defaultBg;
+            };
+            box.MouseLeftButtonDown += (_, args) =>
+            {
+                args.Handled = true;
+                foreach (UIElement child in ScreenshotOcrCanvas.Children)
+                {
+                    if (child is Border b) b.Background = defaultBg;
+                }
+                box.Background = activeBg;
+                try { Clipboard.SetText(lineText); } catch { }
+                ShowToast($"已複製：{lineText}");
+            };
+
+            ScreenshotOcrCanvas.Children.Add(box);
+        }
+    }
+
+    private void OcrCopyAllBtn_Click(object sender, RoutedEventArgs e)
+    {
+        if (_lastOcrResult == null || _lastOcrResult.Lines.Count == 0) return;
+        string text = OcrService.FormatJoinedText(
+            _lastOcrResult.Lines.Select(l => l.Text),
+            SettingsService.Current.OcrRemoveLineBreaks);
+        if (string.IsNullOrEmpty(text)) return;
+        try { Clipboard.SetText(text); } catch { }
+        ShowToast($"已複製全部 {_lastOcrResult.Lines.Count} 行文字");
+    }
+
+    private void OcrCloseBtn_Click(object sender, RoutedEventArgs e) => ExitOcrMode();
+
+    private void ExitOcrMode()
+    {
+        try { _ocrCts?.Cancel(); _ocrCts?.Dispose(); } catch { }
+        _ocrCts = null;
+        _lastOcrResult = null;
+        if (TextOcrToggleBtn != null) TextOcrToggleBtn.IsChecked = false;
+        if (ScreenshotOcrCanvas != null)
+        {
+            ScreenshotOcrCanvas.Children.Clear();
+            ScreenshotOcrCanvas.Visibility = Visibility.Collapsed;
+        }
+        if (ScreenshotInkCanvas != null) ScreenshotInkCanvas.IsHitTestVisible = true;
+        if (OcrToolbarBanner != null) OcrToolbarBanner.Visibility = Visibility.Collapsed;
+        if (OcrTextPanel != null) OcrTextPanel.Visibility = Visibility.Collapsed;
     }
 
     private static void CopyFileToClipboard(string path)
@@ -2780,6 +2974,7 @@ public partial class MainWindow : Window
         try { _nativeFrameCts?.Cancel(); _nativeFrameCts?.Dispose(); } catch { }
         try { _highSpeedFrameCts?.Cancel(); _highSpeedFrameCts?.Dispose(); } catch { }
         try { _proxyCts?.Cancel(); _proxyCts?.Dispose(); } catch { }
+        try { _ocrCts?.Cancel(); _ocrCts?.Dispose(); } catch { }
         _frameCache.Dispose();
         SettingsService.CleanupOldTempRecordings(
             protectedPaths: [_currentVideoPath, _originalVideoPath, _activePlaybackPath]);
