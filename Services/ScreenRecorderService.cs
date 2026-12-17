@@ -31,16 +31,27 @@ public sealed class ScreenRecorderService : IDisposable
     public bool IsRecording { get; private set; }
     public bool IsPaused { get; private set; }
 
+    private bool _systemAudioMuted;
+    private bool _micMuted;
+
     public bool SystemAudioMuted
     {
-        get => _audioMixer?.SystemAudioMuted ?? false;
-        set { if (_audioMixer != null) _audioMixer.SystemAudioMuted = value; }
+        get => _systemAudioMuted;
+        set
+        {
+            _systemAudioMuted = value;
+            if (_audioMixer != null) _audioMixer.SystemAudioMuted = value;
+        }
     }
 
     public bool MicMuted
     {
-        get => _audioMixer?.MicMuted ?? false;
-        set { if (_audioMixer != null) _audioMixer.MicMuted = value; }
+        get => _micMuted;
+        set
+        {
+            _micMuted = value;
+            if (_audioMixer != null) _audioMixer.MicMuted = value;
+        }
     }
 
     public async Task StartAsync(RecordingConfig config)
@@ -52,6 +63,8 @@ public sealed class ScreenRecorderService : IDisposable
         _config = config with { Width = w, Height = h };
 
         _segments.Clear();
+        _systemAudioMuted = false;
+        _micMuted = false;
         _sessionId = DateTime.Now.ToString("yyyyMMdd-HHmmss");
         Directory.CreateDirectory(SettingsService.TempRecordingsDir);
 
@@ -59,8 +72,17 @@ public sealed class ScreenRecorderService : IDisposable
         IsRecording = true;
         IsPaused = false;
 
-        await StartSegmentAsync();
-        _activeWatch.Start();
+        try
+        {
+            await StartSegmentAsync();
+            _activeWatch.Start();
+        }
+        catch
+        {
+            IsRecording = false;
+            IsPaused = false;
+            throw;
+        }
     }
 
     public async Task PauseAsync()
@@ -74,8 +96,8 @@ public sealed class ScreenRecorderService : IDisposable
     public async Task ResumeAsync()
     {
         if (!IsRecording || !IsPaused || _config == null) return;
-        IsPaused = false;
         await StartSegmentAsync();
+        IsPaused = false;
         _activeWatch.Start();
     }
 
@@ -89,7 +111,7 @@ public sealed class ScreenRecorderService : IDisposable
         await StopCurrentSegmentAsync();
 
         // Mux audio into each segment (instant stream-copy video + fast AAC audio)
-        var muxedFiles = new List<string>();
+        var muxedSegments = new List<(string path, bool hasAudio)>();
         foreach (var seg in _segments)
         {
             if (!File.Exists(seg.VideoPath) || new FileInfo(seg.VideoPath).Length < 512) continue;
@@ -98,40 +120,106 @@ public sealed class ScreenRecorderService : IDisposable
             {
                 var muxArgs = $"-y -hide_banner -loglevel error -i \"{seg.VideoPath}\" -i \"{seg.AudioWavPath}\" " +
                               $"-map 0:v -map 1:a -c:v copy -c:a aac -b:a 192k -shortest -movflags +faststart \"{seg.MuxedPath}\"";
-                await RunFfmpegQuietAsync(muxArgs);
-                try { File.Delete(seg.VideoPath); } catch { }
-                try { File.Delete(seg.AudioWavPath); } catch { }
-                if (File.Exists(seg.MuxedPath)) muxedFiles.Add(seg.MuxedPath);
+                bool muxOk = await RunFfmpegQuietAsync(muxArgs);
+                if (muxOk && File.Exists(seg.MuxedPath) && new FileInfo(seg.MuxedPath).Length > 512)
+                {
+                    try { File.Delete(seg.VideoPath); } catch { }
+                    try { File.Delete(seg.AudioWavPath); } catch { }
+                    muxedSegments.Add((seg.MuxedPath, true));
+                }
+                else
+                {
+                    // Preserve original video segment if muxing failed so recording is not lost
+                    try { if (File.Exists(seg.MuxedPath)) File.Delete(seg.MuxedPath); } catch { }
+                    try { File.Delete(seg.AudioWavPath); } catch { }
+                    muxedSegments.Add((seg.VideoPath, false));
+                }
             }
             else
             {
                 if (seg.AudioWavPath != null) try { File.Delete(seg.AudioWavPath); } catch { }
-                muxedFiles.Add(seg.VideoPath);
+                muxedSegments.Add((seg.VideoPath, false));
             }
         }
 
-        if (muxedFiles.Count == 0) return null;
+        if (muxedSegments.Count == 0) return null;
 
         var finalPath = Path.Combine(SettingsService.TempRecordingsDir, $"Recording_{_sessionId}.mp4");
-        if (muxedFiles.Count == 1)
+        if (muxedSegments.Count == 1)
         {
-            if (File.Exists(finalPath)) File.Delete(finalPath);
-            File.Move(muxedFiles[0], finalPath);
+            File.Move(muxedSegments[0].path, finalPath, overwrite: true);
             return finalPath;
+        }
+
+        // Normalize stream layout before concat if some segments have audio and others do not
+        bool anyHasAudio = muxedSegments.Any(s => s.hasAudio);
+        bool allHaveAudio = muxedSegments.All(s => s.hasAudio);
+        var concatInputs = new List<string>(muxedSegments.Count);
+        var tempPaddedFiles = new List<string>();
+
+        if (anyHasAudio && !allHaveAudio)
+        {
+            for (int i = 0; i < muxedSegments.Count; i++)
+            {
+                var seg = muxedSegments[i];
+                if (seg.hasAudio)
+                {
+                    concatInputs.Add(seg.path);
+                    continue;
+                }
+
+                var paddedPath = Path.Combine(SettingsService.TempRecordingsDir, $"seg_{_sessionId}_{i:D2}_pad.mp4");
+                var padArgs = $"-y -hide_banner -loglevel error -i \"{seg.path}\" " +
+                              "-f lavfi -i anullsrc=channel_layout=stereo:sample_rate=48000 " +
+                              $"-map 0:v -map 1:a -c:v copy -c:a aac -b:a 192k -shortest -movflags +faststart \"{paddedPath}\"";
+                bool padOk = await RunFfmpegQuietAsync(padArgs);
+                if (padOk && File.Exists(paddedPath) && new FileInfo(paddedPath).Length > 512)
+                {
+                    concatInputs.Add(paddedPath);
+                    tempPaddedFiles.Add(paddedPath);
+                }
+                else
+                {
+                    try { if (File.Exists(paddedPath)) File.Delete(paddedPath); } catch { }
+                    concatInputs.Add(seg.path);
+                }
+            }
+        }
+        else
+        {
+            concatInputs.AddRange(muxedSegments.Select(s => s.path));
         }
 
         // Lossless concat for multi-segment (paused/resumed) recordings
         var listFile = Path.Combine(SettingsService.TempRecordingsDir, $"concat_{_sessionId}.txt");
         var sb = new StringBuilder();
-        foreach (var m in muxedFiles) sb.AppendLine($"file '{m.Replace("'", "'\\''")}'");
+        foreach (var m in concatInputs) sb.AppendLine($"file '{m.Replace("'", "'\\''")}'");
         await File.WriteAllTextAsync(listFile, sb.ToString(), new UTF8Encoding(false));
 
-        await RunFfmpegQuietAsync($"-y -hide_banner -loglevel error -f concat -safe 0 -i \"{listFile}\" -c copy -movflags +faststart \"{finalPath}\"");
+        bool concatOk = await RunFfmpegQuietAsync($"-y -hide_banner -loglevel error -f concat -safe 0 -i \"{listFile}\" -c copy -movflags +faststart \"{finalPath}\"");
+
+        // Fallback to re-encode concat if stream-copy failed (e.g. mixed codec params after hardware->software fallback)
+        if (!concatOk || !File.Exists(finalPath) || new FileInfo(finalPath).Length <= 512)
+        {
+            try { if (File.Exists(finalPath)) File.Delete(finalPath); } catch { }
+            int cq = _config?.QualityCq ?? 19;
+            string audioArgs = anyHasAudio ? "-c:a aac -b:a 192k" : "-an";
+            concatOk = await RunFfmpegQuietAsync(
+                $"-y -hide_banner -loglevel error -f concat -safe 0 -i \"{listFile}\" -c:v libx264 -preset veryfast -crf {cq} -pix_fmt yuv420p {audioArgs} -movflags +faststart \"{finalPath}\"");
+        }
 
         try { File.Delete(listFile); } catch { }
-        foreach (var m in muxedFiles) try { File.Delete(m); } catch { }
+        foreach (var pad in tempPaddedFiles) try { File.Delete(pad); } catch { }
 
-        return File.Exists(finalPath) ? finalPath : null;
+        if (concatOk && File.Exists(finalPath) && new FileInfo(finalPath).Length > 512)
+        {
+            foreach (var seg in muxedSegments) try { File.Delete(seg.path); } catch { }
+            return finalPath;
+        }
+
+        // Concat failed: clean up invalid partial output and preserve segments on disk
+        try { if (File.Exists(finalPath)) File.Delete(finalPath); } catch { }
+        return null;
     }
 
     public async Task DiscardAsync()
@@ -159,29 +247,83 @@ public sealed class ScreenRecorderService : IDisposable
         var muxedPath = Path.Combine(SettingsService.TempRecordingsDir, $"seg_{_sessionId}_{idx:D2}_m.mp4");
         _segments.Add(new SegmentPair(videoPath, wavPath, muxedPath));
 
-        bool prevSysMuted = _audioMixer?.SystemAudioMuted ?? false;
-        bool prevMicMuted = _audioMixer?.MicMuted ?? false;
-
         var monitor = FfmpegLocator.HasDdagrab
             ? MonitorService.FindContainingMonitor(_config.X, _config.Y, _config.Width, _config.Height)
             : null;
-        bool useDda = monitor != null && monitor.AdapterIndex == 0;
+        bool canUseDda = monitor != null && monitor.AdapterIndex == 0;
+        bool preferNvenc = _config.PreferHardware && FfmpegLocator.HasNvenc;
 
-        var args = BuildVideoFfmpegArgs(_config, videoPath, useDda, monitor);
-        _ffmpeg = LaunchFfmpeg(args);
+        // Ordered fallback chain: ddagrab+nvenc -> gdigrab+nvenc -> ddagrab+libx264 -> gdigrab+libx264
+        var attempts = new List<(bool useDda, bool useNvenc)>();
+        if (canUseDda && preferNvenc)
+        {
+            attempts.Add((true, true));
+            attempts.Add((false, true));
+            attempts.Add((true, false));
+            attempts.Add((false, false));
+        }
+        else if (preferNvenc)
+        {
+            attempts.Add((false, true));
+            attempts.Add((false, false));
+        }
+        else if (canUseDda)
+        {
+            attempts.Add((true, false));
+            attempts.Add((false, false));
+        }
+        else
+        {
+            attempts.Add((false, false));
+        }
+
+        Process? startedProc = null;
+        bool anyNvencAttempted = false;
+        bool anyNvencSucceeded = false;
+
+        foreach (var (useDda, useNvenc) in attempts)
+        {
+            if (useNvenc) anyNvencAttempted = true;
+            var args = BuildVideoFfmpegArgs(_config, videoPath, useDda, useDda ? monitor : null, useNvenc);
+            Process proc;
+            try
+            {
+                proc = LaunchFfmpeg(args);
+            }
+            catch
+            {
+                continue;
+            }
+
+            await Task.Delay(250);
+            if (!proc.HasExited)
+            {
+                startedProc = proc;
+                if (useNvenc) anyNvencSucceeded = true;
+                break;
+            }
+
+            try { proc.Dispose(); } catch { }
+            try { if (File.Exists(videoPath)) File.Delete(videoPath); } catch { }
+        }
+
+        if (anyNvencAttempted && !anyNvencSucceeded && startedProc != null)
+        {
+            FfmpegLocator.MarkNvencUnavailable();
+        }
+
+        if (startedProc == null)
+        {
+            _segments.RemoveAt(_segments.Count - 1);
+            throw new InvalidOperationException("無法啟動 FFmpeg 螢幕錄製，請確認 FFmpeg 安裝正常且有足夠的系統權限。");
+        }
+
+        _ffmpeg = startedProc;
 
         if (useAudio && wavPath != null)
         {
-            _audioMixer = new WasapiAudioMixer(wavPath, _config.RecordSystemAudio, _config.RecordMicrophone, prevSysMuted, prevMicMuted);
+            _audioMixer = new WasapiAudioMixer(wavPath, _config.RecordSystemAudio, _config.RecordMicrophone, _systemAudioMuted, _micMuted);
             _audioMixer.Start();
-        }
-
-        // Verify ddagrab didn't immediately exit (e.g. unsupported virtual display); fallback cleanly to gdigrab
-        await Task.Delay(250);
-        if (_ffmpeg.HasExited && _ffmpeg.ExitCode != 0 && useDda)
-        {
-            var fallbackArgs = BuildVideoFfmpegArgs(_config, videoPath, useDda: false, mon: null);
-            _ffmpeg = LaunchFfmpeg(fallbackArgs);
         }
     }
 
@@ -197,22 +339,29 @@ public sealed class ScreenRecorderService : IDisposable
                 CreateNoWindow = true,
                 RedirectStandardInput = true,
                 RedirectStandardError = true,
-                RedirectStandardOutput = true,
+                RedirectStandardOutput = false,
             }
         };
         p.ErrorDataReceived += (_, _) => { };
-        p.Start();
-        p.BeginErrorReadLine();
-        return p;
+        try
+        {
+            p.Start();
+            p.BeginErrorReadLine();
+            return p;
+        }
+        catch
+        {
+            p.Dispose();
+            throw;
+        }
     }
 
-    private static string BuildVideoFfmpegArgs(RecordingConfig cfg, string outPath, bool useDda, MonitorInfo? mon)
+    private static string BuildVideoFfmpegArgs(RecordingConfig cfg, string outPath, bool useDda, MonitorInfo? mon, bool useNvenc)
     {
         var sb = new StringBuilder();
         sb.Append("-y -hide_banner -loglevel warning ");
 
         int gop = Math.Max(15, cfg.Fps / 2);
-        bool useNvenc = cfg.PreferHardware && FfmpegLocator.HasNvenc;
         int drawMouse = cfg.IncludeCursor ? 1 : 0;
 
         if (useDda && mon != null)
@@ -237,56 +386,61 @@ public sealed class ScreenRecorderService : IDisposable
 
     private async Task StopCurrentSegmentAsync()
     {
-        var proc = _ffmpeg;
-        _ffmpeg = null;
-
-        var mixer = _audioMixer;
-        _audioMixer = null;
+        var proc = Interlocked.Exchange(ref _ffmpeg, null);
+        var mixer = Interlocked.Exchange(ref _audioMixer, null);
 
         // Stop both video and audio simultaneously so durations match closely
-        var audioStopTask = Task.Run(() => mixer?.Stop());
+        var audioStopTask = Task.Run(() => mixer?.Dispose());
 
         if (proc != null && !proc.HasExited)
         {
             try
             {
-                await proc.StandardInput.WriteAsync("q");
-                await proc.StandardInput.FlushAsync();
+                await proc.StandardInput.WriteAsync("q").ConfigureAwait(false);
+                await proc.StandardInput.FlushAsync().ConfigureAwait(false);
             }
             catch { }
 
-            var exited = await Task.Run(() => proc.WaitForExit(5000));
+            var exited = await Task.Run(() => proc.WaitForExit(5000)).ConfigureAwait(false);
             if (!exited)
             {
                 try { proc.Kill(entireProcessTree: true); } catch { }
             }
         }
 
-        await audioStopTask;
+        await audioStopTask.ConfigureAwait(false);
         proc?.Dispose();
     }
 
-    private static async Task RunFfmpegQuietAsync(string args)
+    private static async Task<bool> RunFfmpegQuietAsync(string args)
     {
-        using var p = new Process
+        try
         {
-            StartInfo = new ProcessStartInfo
+            using var p = new Process
             {
-                FileName = FfmpegLocator.FfmpegPath,
-                Arguments = args,
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                RedirectStandardError = true
-            }
-        };
-        p.ErrorDataReceived += (_, _) => { };
-        p.Start();
-        p.BeginErrorReadLine();
-        await p.WaitForExitAsync();
+                StartInfo = new ProcessStartInfo
+                {
+                    FileName = FfmpegLocator.FfmpegPath,
+                    Arguments = args,
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    RedirectStandardError = true
+                }
+            };
+            p.ErrorDataReceived += (_, _) => { };
+            p.Start();
+            p.BeginErrorReadLine();
+            await p.WaitForExitAsync().ConfigureAwait(false);
+            return p.ExitCode == 0;
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     public void Dispose()
     {
-        try { StopCurrentSegmentAsync().Wait(2000); } catch { }
+        try { Task.Run(() => StopCurrentSegmentAsync()).Wait(2000); } catch { }
     }
 }

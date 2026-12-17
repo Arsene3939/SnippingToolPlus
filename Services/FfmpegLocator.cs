@@ -8,31 +8,73 @@ public static class FfmpegLocator
 {
     public static string FfmpegPath { get; private set; } = "ffmpeg";
     public static string FfprobePath { get; private set; } = "ffprobe";
-    public static bool HasNvenc { get; private set; }
+    private static volatile bool _hasNvenc;
+    public static bool HasNvenc
+    {
+        get => _hasNvenc;
+        private set => _hasNvenc = value;
+    }
     public static bool HasDdagrab { get; private set; }
 
+    private static readonly object InitLock = new();
     private static bool _initialized;
 
     public static void Initialize()
     {
-        if (_initialized) return;
-        _initialized = true;
+        lock (InitLock)
+        {
+            if (_initialized) return;
+            _initialized = true;
 
-        FfmpegPath = FindExecutable("ffmpeg.exe");
-        FfprobePath = FindExecutable("ffprobe.exe");
+            FfmpegPath = FindExecutable("ffmpeg.exe");
+            FfprobePath = FindExecutable("ffprobe.exe");
 
+            try
+            {
+                var enc = RunQuick(FfmpegPath, "-hide_banner -encoders");
+                bool listedNvenc = enc.Contains("h264_nvenc", StringComparison.OrdinalIgnoreCase);
+                HasNvenc = listedNvenc && ProbeHardwareEncoder(FfmpegPath, "h264_nvenc");
+
+                var flt = RunQuick(FfmpegPath, "-hide_banner -filters");
+                HasDdagrab = flt.Contains("ddagrab", StringComparison.OrdinalIgnoreCase);
+            }
+            catch
+            {
+                HasNvenc = false;
+                HasDdagrab = false;
+            }
+        }
+    }
+
+    public static void MarkNvencUnavailable() => HasNvenc = false;
+
+    private static bool ProbeHardwareEncoder(string exe, string encoderName)
+    {
         try
         {
-            var enc = RunQuick(FfmpegPath, "-hide_banner -encoders");
-            HasNvenc = enc.Contains("h264_nvenc", StringComparison.OrdinalIgnoreCase);
-
-            var flt = RunQuick(FfmpegPath, "-hide_banner -filters");
-            HasDdagrab = flt.Contains("ddagrab", StringComparison.OrdinalIgnoreCase);
+            using var p = new Process();
+            p.StartInfo = new ProcessStartInfo
+            {
+                FileName = exe,
+                Arguments = $"-hide_banner -loglevel error -f lavfi -i color=c=black:s=256x256:d=0.05 -frames:v 1 -c:v {encoderName} -preset p4 -tune hq -rc vbr -f null -",
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = false,
+                RedirectStandardError = true,
+            };
+            p.ErrorDataReceived += (_, _) => { };
+            p.Start();
+            p.BeginErrorReadLine();
+            if (!p.WaitForExit(5000))
+            {
+                try { p.Kill(entireProcessTree: true); } catch { }
+                return false;
+            }
+            return p.ExitCode == 0;
         }
         catch
         {
-            HasNvenc = false;
-            HasDdagrab = false;
+            return false;
         }
     }
 

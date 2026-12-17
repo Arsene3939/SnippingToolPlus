@@ -148,11 +148,11 @@ public partial class CaptureOverlayWindow : Window
                 WindowStyleHelper.SWP_SHOWWINDOW);
         };
 
+        SizeChanged += (_, _) => RefreshOverlayScale();
+
         Loaded += (_, _) =>
         {
-            var dpi = VisualTreeHelper.GetDpi(this);
-            _dpiX = dpi.DpiScaleX;
-            _dpiY = dpi.DpiScaleY;
+            RefreshOverlayScale();
 
             _windows = MonitorService.GetVisibleWindows(new WindowInteropHelper(this).Handle);
             _monitors = MonitorService.GetMonitors();
@@ -170,6 +170,29 @@ public partial class CaptureOverlayWindow : Window
             _frozenBitmap?.Dispose();
             _frozenBitmap = null;
         };
+    }
+
+    private void RefreshOverlayScale()
+    {
+        int physW = _virtPhys.Right - _virtPhys.Left;
+        int physH = _virtPhys.Bottom - _virtPhys.Top;
+        if (ActualWidth > 1 && ActualHeight > 1 && physW > 0 && physH > 0)
+        {
+            _dpiX = physW / ActualWidth;
+            _dpiY = physH / ActualHeight;
+        }
+        else
+        {
+            var dpi = VisualTreeHelper.GetDpi(this);
+            _dpiX = dpi.DpiScaleX > 0 ? dpi.DpiScaleX : 1.0;
+            _dpiY = dpi.DpiScaleY > 0 ? dpi.DpiScaleY : 1.0;
+        }
+    }
+
+    protected override void OnDpiChanged(DpiScale oldDpi, DpiScale newDpi)
+    {
+        base.OnDpiChanged(oldDpi, newDpi);
+        RefreshOverlayScale();
     }
 
     private void ApplyModeUi()
