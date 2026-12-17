@@ -15,10 +15,13 @@ public record ExportResult(bool Success, string OutputPath, long OutputBytes, st
 /// </summary>
 public static class VideoExportService
 {
+    public const double MinSpeed = 0.1;
+    public const double MaxSpeed = 100.0;
+
     public static (double estimatedDurationSec, int estimatedVideoKbps, int estimatedAudioKbps) EstimateOutput(
         double trimDurationSec, double speed, double maxSizeMb, bool hasAudio)
     {
-        speed = Math.Clamp(speed, 0.1, 16.0);
+        speed = Math.Clamp(speed, MinSpeed, MaxSpeed);
         double outDur = Math.Max(0.05, trimDurationSec / speed);
 
         if (maxSizeMb <= 0)
@@ -36,7 +39,7 @@ public static class VideoExportService
             else audioKbps = 48;
         }
 
-        int videoKbps = Math.Max(100, (int)Math.Floor(totalKbps - audioKbps));
+        int videoKbps = (int)Math.Clamp(Math.Floor(totalKbps - audioKbps), 100.0, 500_000.0);
         return (outDur, videoKbps, audioKbps);
     }
 
@@ -69,7 +72,7 @@ public static class VideoExportService
     {
         FfmpegLocator.Initialize();
 
-        double speed = Math.Clamp(opt.Speed, 0.1, 16.0);
+        double speed = Math.Clamp(opt.Speed, MinSpeed, MaxSpeed);
         double trimDur = Math.Max(0.02, opt.EndSeconds - opt.StartSeconds);
         double outDur = Math.Max(0.02, trimDur / speed);
         double safeFps = Math.Clamp(opt.TargetFps > 0 ? opt.TargetFps : 30.0, 1.0, 240.0);
@@ -166,7 +169,7 @@ public static class VideoExportService
                     else if (totalKbps > 250) audioKbps = 64;
                     else audioKbps = 48;
                 }
-                int videoKbps = Math.Max(80, (int)Math.Floor(totalKbps - audioKbps));
+                int videoKbps = (int)Math.Clamp(Math.Floor(totalKbps - audioKbps), 80.0, 500_000.0);
                 int maxrateKbps = (int)Math.Ceiling(videoKbps * 1.15);
                 int bufsizeKbps = Math.Max(videoKbps * 2, 500);
                 int gop = Math.Max(15, (int)Math.Round(safeFps / 2.0));
@@ -242,7 +245,7 @@ public static class VideoExportService
     public static string BuildAtempoChain(double speed)
     {
         var filters = new List<string>();
-        double rem = speed;
+        double rem = Math.Clamp(speed, MinSpeed, MaxSpeed);
         while (rem > 2.0)
         {
             filters.Add("atempo=2.0");

@@ -16,11 +16,14 @@ namespace SnippingToolPlus.Services;
 public sealed class FrameCacheService : IDisposable
 {
     private const int MaxCachedFrames = 120;
+    private const int MaxNativeCachedFrames = 6;
     private const int BurstFrames = 24;
 
     private readonly object _lock = new();
     private readonly Dictionary<int, BitmapSource> _cache = new();
     private readonly LinkedList<int> _lru = new();
+    private readonly Dictionary<int, BitmapSource> _nativeCache = new();
+    private readonly LinkedList<int> _nativeLru = new();
     private readonly SemaphoreSlim _decodeSem = new(1, 1);
 
     private string _videoPath = "";
@@ -30,6 +33,7 @@ public sealed class FrameCacheService : IDisposable
     private int _lastRequestedFrame = -1;
 
     public VideoInfo? CurrentInfo => _info;
+    public bool IsPreviewDownscaled => _info != null && (_info.Width > _previewW || _info.Height > _previewH);
 
     public static async Task<VideoInfo> ProbeAsync(string path)
     {
@@ -172,9 +176,15 @@ public sealed class FrameCacheService : IDisposable
 
     public void LoadVideo(VideoInfo info)
     {
-        Clear();
-        _info = info;
-        _videoPath = info.FilePath;
+        lock (_lock)
+        {
+            _cache.Clear();
+            _lru.Clear();
+            _nativeCache.Clear();
+            _nativeLru.Clear();
+            _info = info;
+            _videoPath = info.FilePath;
+        }
         _lastRequestedFrame = -1;
 
         // Cap preview decode resolution to 1920px wide for ultra-fast frame stepping while staying razor-sharp
@@ -195,6 +205,8 @@ public sealed class FrameCacheService : IDisposable
         {
             _cache.Clear();
             _lru.Clear();
+            _nativeCache.Clear();
+            _nativeLru.Clear();
         }
     }
 
@@ -211,6 +223,137 @@ public sealed class FrameCacheService : IDisposable
         }
         bmp = null;
         return false;
+    }
+
+    public bool TryGetNativeCachedFrame(int frameIndex, out BitmapSource? bmp)
+    {
+        lock (_lock)
+        {
+            if (_nativeCache.TryGetValue(frameIndex, out bmp))
+            {
+                _nativeLru.Remove(frameIndex);
+                _nativeLru.AddFirst(frameIndex);
+                return true;
+            }
+        }
+        bmp = null;
+        return false;
+    }
+
+    /// <summary>
+    /// Decodes a single frame at full native source resolution (no downscale) for crisp zoomed preview.
+    /// Falls back to the regular preview cache when the source video is already at native resolution.
+    /// </summary>
+    public async Task<BitmapSource?> GetNativeFrameAsync(int frameIndex, CancellationToken ct = default)
+    {
+        var info = _info;
+        var videoPath = _videoPath;
+        if (info == null || string.IsNullOrEmpty(videoPath) || !File.Exists(videoPath))
+            return null;
+
+        frameIndex = Math.Clamp(frameIndex, 0, Math.Max(0, info.TotalFrames - 1));
+        if (!IsPreviewDownscaled)
+            return await GetFrameAsync(frameIndex, ct).ConfigureAwait(false);
+
+        if (TryGetNativeCachedFrame(frameIndex, out var cached))
+            return cached;
+
+        int nativeW = Math.Max(2, info.Width);
+        int nativeH = Math.Max(2, info.Height);
+        double fps = info.Fps > 0 ? info.Fps : 30.0;
+
+        bool acquired = false;
+        try
+        {
+            await _decodeSem.WaitAsync(ct).ConfigureAwait(false);
+            acquired = true;
+
+            if (!string.Equals(_videoPath, videoPath, StringComparison.OrdinalIgnoreCase))
+                return null;
+            if (TryGetNativeCachedFrame(frameIndex, out cached))
+                return cached;
+
+            double targetSec = frameIndex / fps;
+            double fastSeek = Math.Max(0.0, targetSec - 1.5);
+            double fineSeek = Math.Max(0.0, targetSec - fastSeek);
+
+            var fastStr = fastSeek.ToString("F6", CultureInfo.InvariantCulture);
+            var fineStr = fineSeek.ToString("F6", CultureInfo.InvariantCulture);
+            var args = $"-hide_banner -loglevel error -ss {fastStr} -i \"{videoPath}\" -ss {fineStr} " +
+                       $"-frames:v 1 -vf \"scale={nativeW}:{nativeH}:flags=lanczos\" -f rawvideo -pix_fmt bgra -";
+
+            using var p = new Process
+            {
+                StartInfo = new ProcessStartInfo
+                {
+                    FileName = FfmpegLocator.FfmpegPath,
+                    Arguments = args,
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true
+                }
+            };
+
+            p.ErrorDataReceived += (_, _) => { };
+            p.Start();
+            p.BeginErrorReadLine();
+            using var reg = ct.Register(() => { try { if (!p.HasExited) p.Kill(entireProcessTree: true); } catch { } });
+            try
+            {
+                var stream = p.StandardOutput.BaseStream;
+                int stride = nativeW * 4;
+                int frameBytes = stride * nativeH;
+                var buf = new byte[frameBytes];
+                int read = 0;
+                while (read < frameBytes)
+                {
+                    int n = await stream.ReadAsync(buf.AsMemory(read, frameBytes - read), ct).ConfigureAwait(false);
+                    if (n <= 0) break;
+                    read += n;
+                }
+                if (read < frameBytes || ct.IsCancellationRequested ||
+                    !string.Equals(_videoPath, videoPath, StringComparison.OrdinalIgnoreCase))
+                    return null;
+
+                var bmp = BitmapSource.Create(
+                    nativeW, nativeH, 96, 96,
+                    PixelFormats.Bgra32, null, buf, stride);
+                bmp.Freeze();
+
+                PutNativeCache(videoPath, frameIndex, bmp);
+                return bmp;
+            }
+            finally
+            {
+                try { if (!p.HasExited) p.Kill(entireProcessTree: true); } catch { }
+            }
+        }
+        finally
+        {
+            if (acquired) _decodeSem.Release();
+        }
+    }
+
+    private void PutNativeCache(string expectedVideoPath, int frameIndex, BitmapSource bmp)
+    {
+        lock (_lock)
+        {
+            if (!string.Equals(_videoPath, expectedVideoPath, StringComparison.OrdinalIgnoreCase))
+                return;
+            if (_nativeCache.ContainsKey(frameIndex))
+                _nativeLru.Remove(frameIndex);
+
+            _nativeCache[frameIndex] = bmp;
+            _nativeLru.AddFirst(frameIndex);
+
+            while (_nativeLru.Count > MaxNativeCachedFrames)
+            {
+                var oldest = _nativeLru.Last!.Value;
+                _nativeLru.RemoveLast();
+                _nativeCache.Remove(oldest);
+            }
+        }
     }
 
     public async Task<BitmapSource?> GetFrameAsync(int frameIndex, CancellationToken ct = default)
@@ -416,6 +559,73 @@ public sealed class FrameCacheService : IDisposable
             try { if (!p.HasExited) p.Kill(entireProcessTree: true); } catch { }
         }
         return list;
+    }
+
+    /// <summary>
+    /// Extracts a single pixel-accurate frame at full native resolution to PNG or JPEG using FFmpeg.
+    /// </summary>
+    public static async Task<bool> ExtractFullResFrameAsync(
+        string videoPath,
+        double targetSeconds,
+        string outputPath,
+        CancellationToken ct = default)
+    {
+        if (string.IsNullOrEmpty(videoPath) || string.IsNullOrWhiteSpace(outputPath) || !File.Exists(videoPath))
+            return false;
+
+        FfmpegLocator.Initialize();
+        var outDir = Path.GetDirectoryName(outputPath);
+        if (!string.IsNullOrEmpty(outDir)) Directory.CreateDirectory(outDir);
+
+        double safeSec = Math.Max(0.0, targetSeconds);
+        double fastSeek = Math.Max(0.0, safeSec - 1.5);
+        double fineSeek = Math.Max(0.0, safeSec - fastSeek);
+
+        var fastStr = fastSeek.ToString("F6", CultureInfo.InvariantCulture);
+        var fineStr = fineSeek.ToString("F6", CultureInfo.InvariantCulture);
+
+        var ext = Path.GetExtension(outputPath).ToLowerInvariant();
+        string tempExt = ext is ".jpg" or ".jpeg" ? ".jpg" : ".png";
+        string qualityArgs = tempExt == ".jpg" ? "-q:v 2 " : "";
+        string tempDir = string.IsNullOrEmpty(outDir) ? SettingsService.TempRecordingsDir : outDir;
+        Directory.CreateDirectory(tempDir);
+        string tempPath = Path.Combine(tempDir, $".tmp_frame_{Guid.NewGuid():N}{tempExt}");
+
+        try
+        {
+            var args = $"-y -hide_banner -loglevel error -ss {fastStr} -i \"{videoPath}\" -ss {fineStr} " +
+                       $"-frames:v 1 -update 1 {qualityArgs}\"{tempPath}\"";
+
+            using var p = new Process
+            {
+                StartInfo = new ProcessStartInfo
+                {
+                    FileName = FfmpegLocator.FfmpegPath,
+                    Arguments = args,
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    RedirectStandardOutput = false,
+                    RedirectStandardError = true
+                }
+            };
+            p.ErrorDataReceived += (_, _) => { };
+            p.Start();
+            p.BeginErrorReadLine();
+
+            using var reg = ct.Register(() => { try { if (!p.HasExited) p.Kill(entireProcessTree: true); } catch { } });
+            await p.WaitForExitAsync(ct).ConfigureAwait(false);
+
+            if (p.ExitCode == 0 && File.Exists(tempPath) && new FileInfo(tempPath).Length > 0)
+            {
+                File.Move(tempPath, outputPath, overwrite: true);
+                return true;
+            }
+            return false;
+        }
+        finally
+        {
+            try { if (File.Exists(tempPath)) File.Delete(tempPath); } catch { }
+        }
     }
 
     private static double ParseFraction(string? frac)

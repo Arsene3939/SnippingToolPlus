@@ -169,7 +169,8 @@ public partial class App : Application
             _isCapturingOrRecording = false;
             if (mainWasVisible)
             {
-                _mainWindow!.Show();
+                _mainWindow!.SyncSettingsUi();
+                _mainWindow.Show();
                 _mainWindow.Activate();
             }
             return;
@@ -305,6 +306,7 @@ public partial class App : Application
             _mainWindow = new MainWindow();
             MainWindow = _mainWindow;
         }
+        _mainWindow.SyncSettingsUi();
         if (!_mainWindow.IsVisible) _mainWindow.Show();
         if (_mainWindow.WindowState == WindowState.Minimized) _mainWindow.WindowState = WindowState.Normal;
         _mainWindow.Activate();
