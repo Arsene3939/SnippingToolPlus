@@ -15,6 +15,23 @@ public static class FfmpegLocator
         private set => _hasNvenc = value;
     }
     public static bool HasDdagrab { get; private set; }
+    private static volatile bool _hasCudaHwaccel;
+    public static bool HasCudaHwaccel
+    {
+        get => _hasCudaHwaccel;
+        private set => _hasCudaHwaccel = value;
+    }
+    private static volatile bool _hasD3d11vaHwaccel;
+    public static bool HasD3d11vaHwaccel
+    {
+        get => _hasD3d11vaHwaccel;
+        private set => _hasD3d11vaHwaccel = value;
+    }
+    public static string? PreferredHwaccel =>
+        HasCudaHwaccel ? "cuda" :
+        HasD3d11vaHwaccel ? "d3d11va" :
+        null;
+    public static string LastNvencProbeError { get; private set; } = "";
 
     private static readonly object InitLock = new();
     private static bool _initialized;
@@ -37,16 +54,36 @@ public static class FfmpegLocator
 
                 var flt = RunQuick(FfmpegPath, "-hide_banner -filters");
                 HasDdagrab = flt.Contains("ddagrab", StringComparison.OrdinalIgnoreCase);
+
+                var hw = RunQuick(FfmpegPath, "-hide_banner -hwaccels");
+                HasD3d11vaHwaccel = ContainsHwaccel(hw, "d3d11va");
+                HasCudaHwaccel = HasNvenc && ContainsHwaccel(hw, "cuda");
             }
             catch
             {
                 HasNvenc = false;
                 HasDdagrab = false;
+                HasCudaHwaccel = false;
+                HasD3d11vaHwaccel = false;
             }
         }
     }
 
-    public static void MarkNvencUnavailable() => HasNvenc = false;
+    public static void MarkNvencUnavailable()
+    {
+        HasNvenc = false;
+        HasCudaHwaccel = false;
+    }
+
+    private static bool ContainsHwaccel(string hwaccelsOutput, string name)
+    {
+        foreach (var rawLine in hwaccelsOutput.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (rawLine.Trim().Equals(name, StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+        return false;
+    }
 
     private static bool ProbeHardwareEncoder(string exe, string encoderName)
     {
@@ -62,18 +99,35 @@ public static class FfmpegLocator
                 RedirectStandardOutput = false,
                 RedirectStandardError = true,
             };
-            p.ErrorDataReceived += (_, _) => { };
+            var errSb = new StringBuilder();
+            var errLock = new object();
+            p.ErrorDataReceived += (_, e) =>
+            {
+                if (!string.IsNullOrEmpty(e.Data))
+                {
+                    lock (errLock) errSb.AppendLine(e.Data);
+                }
+            };
             p.Start();
             p.BeginErrorReadLine();
             if (!p.WaitForExit(5000))
             {
                 try { p.Kill(entireProcessTree: true); } catch { }
+                LastNvencProbeError = "NVENC probe timed out (5000ms).";
                 return false;
             }
-            return p.ExitCode == 0;
+            p.WaitForExit(); // Flush async stderr callbacks
+            if (p.ExitCode != 0)
+            {
+                lock (errLock) LastNvencProbeError = errSb.ToString().Trim();
+                return false;
+            }
+            LastNvencProbeError = "";
+            return true;
         }
-        catch
+        catch (Exception ex)
         {
+            LastNvencProbeError = ex.Message;
             return false;
         }
     }

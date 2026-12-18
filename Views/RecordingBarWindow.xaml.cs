@@ -10,7 +10,16 @@ public partial class RecordingBarWindow : Window
 {
     private readonly ScreenRecorderService _recorder;
     private readonly RecordingBorderWindow _borderWindow;
+    private static readonly SolidColorBrush s_pausedDotBrush = CreateFrozenBrush(0xFF, 0xB9, 0x00);
+    private Brush? _recordRedBrush;
     private readonly DispatcherTimer _timer;
+
+    private static SolidColorBrush CreateFrozenBrush(byte r, byte g, byte b)
+    {
+        var brush = new SolidColorBrush(Color.FromRgb(r, g, b));
+        brush.Freeze();
+        return brush;
+    }
     private readonly Point? _anchorDipPos;
     private bool _isTransitioning;
     private bool _isFinishing;
@@ -69,9 +78,8 @@ public partial class RecordingBarWindow : Window
 
         // Exact native RecordingOverlayToolbar.xbf visual state: DurationTimerControl.Opacity = 0.6 when paused
         TimerText.Opacity = _recorder.IsPaused ? 0.6 : 1.0;
-        RecStatusDot.Fill = _recorder.IsPaused
-            ? new SolidColorBrush(Color.FromRgb(0xFF, 0xB9, 0x00))
-            : (Brush)FindResource("RecordRedBrush");
+        _recordRedBrush ??= (Brush)FindResource("RecordRedBrush");
+        RecStatusDot.Fill = _recorder.IsPaused ? s_pausedDotBrush : _recordRedBrush;
         RecStatusDot.Opacity = _recorder.IsPaused ? 0.6 : 1.0;
     }
 
@@ -178,10 +186,11 @@ public partial class RecordingBarWindow : Window
         }
         finally
         {
+            var handler = RecordingStopped;
             _allowClose = true;
             try { _borderWindow.Close(); } catch { }
             try { Close(); } catch { }
-            RecordingStopped?.Invoke(path);
+            handler?.Invoke(path);
         }
     }
 
@@ -204,10 +213,11 @@ public partial class RecordingBarWindow : Window
         }
         finally
         {
+            var handler = RecordingDiscarded;
             _allowClose = true;
             try { _borderWindow.Close(); } catch { }
             try { Close(); } catch { }
-            RecordingDiscarded?.Invoke();
+            handler?.Invoke();
         }
     }
 
@@ -227,5 +237,14 @@ public partial class RecordingBarWindow : Window
     {
         MicIcon.Text = (MicToggle.IsEnabled && MicToggle.IsChecked == true) ? "\uE720" : "\uF781";
         SysAudioIcon.Text = (SysAudioToggle.IsEnabled && SysAudioToggle.IsChecked == true) ? "\uE767" : "\uE74F";
+    }
+
+    protected override void OnClosed(EventArgs e)
+    {
+        _timer.Stop();
+        _timer.Tick -= Timer_Tick;
+        RecordingStopped = null;
+        RecordingDiscarded = null;
+        base.OnClosed(e);
     }
 }

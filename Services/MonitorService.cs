@@ -87,30 +87,48 @@ public static class MonitorService
             var iid = new Guid("770aae78-f26f-4dba-a829-253c83d1b387");
             if (CreateDXGIFactory1(ref iid, out var factory) == 0 && factory != null)
             {
-                for (uint a = 0; ; a++)
+                try
                 {
-                    if (factory.EnumAdapters1(a, out var adapter) != 0 || adapter == null) break;
-                    for (uint o = 0; ; o++)
+                    for (uint a = 0; ; a++)
                     {
-                        if (adapter.EnumOutputs(o, out var output) != 0 || output == null) break;
-                        if (output.GetDesc(out var desc) == 0 && desc.AttachedToDesktop != 0)
+                        if (factory.EnumAdapters1(a, out var adapter) != 0 || adapter == null) break;
+                        try
                         {
-                            var r = desc.DesktopCoordinates;
-                            result.Add(new MonitorInfo(
-                                DxgiOutputIndex: (int)o,
-                                AdapterIndex: (int)a,
-                                DeviceName: desc.DeviceName,
-                                Left: r.Left,
-                                Top: r.Top,
-                                Width: r.Right - r.Left,
-                                Height: r.Bottom - r.Top,
-                                IsPrimary: r.Left == 0 && r.Top == 0));
+                            for (uint o = 0; ; o++)
+                            {
+                                if (adapter.EnumOutputs(o, out var output) != 0 || output == null) break;
+                                try
+                                {
+                                    if (output.GetDesc(out var desc) == 0 && desc.AttachedToDesktop != 0)
+                                    {
+                                        var r = desc.DesktopCoordinates;
+                                        result.Add(new MonitorInfo(
+                                            DxgiOutputIndex: (int)o,
+                                            AdapterIndex: (int)a,
+                                            DeviceName: desc.DeviceName,
+                                            Left: r.Left,
+                                            Top: r.Top,
+                                            Width: r.Right - r.Left,
+                                            Height: r.Bottom - r.Top,
+                                            IsPrimary: r.Left == 0 && r.Top == 0));
+                                    }
+                                }
+                                finally
+                                {
+                                    Marshal.FinalReleaseComObject(output);
+                                }
+                            }
                         }
-                        Marshal.ReleaseComObject(output);
+                        finally
+                        {
+                            Marshal.FinalReleaseComObject(adapter);
+                        }
                     }
-                    Marshal.ReleaseComObject(adapter);
                 }
-                Marshal.ReleaseComObject(factory);
+                finally
+                {
+                    Marshal.FinalReleaseComObject(factory);
+                }
             }
         }
         catch { }
@@ -178,25 +196,33 @@ public static class MonitorService
     [DllImport("dwmapi.dll")]
     private static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute, out int pvAttribute, int cbAttribute);
 
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int GetWindowTextLength(IntPtr hWnd);
+
     public static List<WindowSnapRect> GetVisibleWindows(IntPtr excludeHandle)
     {
         var list = new List<WindowSnapRect>();
+        var sb = new System.Text.StringBuilder(256);
+        int rectSize = Marshal.SizeOf<RECT>();
         EnumWindows((hWnd, _) =>
         {
             if (hWnd == excludeHandle || !IsWindowVisible(hWnd) || IsIconic(hWnd)) return true;
+
+            // Fast cheap filter before cross-process DWM IPC calls
+            if (GetWindowTextLength(hWnd) <= 0) return true;
 
             // Skip cloaked UWP/shell windows
             if (DwmGetWindowAttribute(hWnd, 14 /*DWMWA_CLOAKED*/, out int cloaked, sizeof(int)) == 0 && cloaked != 0)
                 return true;
 
-            if (DwmGetWindowAttribute(hWnd, 9 /*DWMWA_EXTENDED_FRAME_BOUNDS*/, out RECT rect, Marshal.SizeOf<RECT>()) != 0)
+            if (DwmGetWindowAttribute(hWnd, 9 /*DWMWA_EXTENDED_FRAME_BOUNDS*/, out RECT rect, rectSize) != 0)
                 return true;
 
             int w = rect.Right - rect.Left;
             int h = rect.Bottom - rect.Top;
             if (w < 80 || h < 80) return true;
 
-            var sb = new System.Text.StringBuilder(256);
+            sb.Clear();
             GetWindowText(hWnd, sb, sb.Capacity);
             var title = sb.ToString();
             if (string.IsNullOrWhiteSpace(title)) return true;

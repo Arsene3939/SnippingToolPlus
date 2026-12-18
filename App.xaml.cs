@@ -24,6 +24,10 @@ public partial class App : Application
     private ScreenRecorderService? _activeRecorder;
     private RecordingBarWindow? _activeRecordingBar;
     private bool _isCapturingOrRecording;
+    private string? _lastBackgroundScreenshotPath;
+
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmFlush();
 
     protected override void OnStartup(StartupEventArgs e)
     {
@@ -74,9 +78,6 @@ public partial class App : Application
         SetupTrayIcon();
         bool hotkeyOk = SetupGlobalHotkey();
 
-        _mainWindow = new MainWindow();
-        MainWindow = _mainWindow;
-
         if (!hotkeyOk && _trayIcon != null)
         {
             _trayIcon.ShowBalloonTip(
@@ -92,7 +93,7 @@ public partial class App : Application
         }
         else if (!startMinimized)
         {
-            _mainWindow.Show();
+            ShowMainWindow();
         }
     }
 
@@ -170,53 +171,91 @@ public partial class App : Application
                 if (!proceed) return;
             }
 
+            _mainWindow?.CancelIdleMemoryTrim();
+
             if (mainWasVisible)
             {
                 _mainWindow!.Hide();
-                await Task.Delay(120); // let MainWindow vanish before freezing screen
+                // Wait 2 DWM VSync frames (~16-33ms) so MainWindow is fully removed from composition before screen capture.
+                await Task.Run(() =>
+                {
+                    try
+                    {
+                        if (DwmFlush() != 0 || DwmFlush() != 0)
+                            Thread.Sleep(32);
+                    }
+                    catch
+                    {
+                        Thread.Sleep(32);
+                    }
+                });
             }
 
-            var (frozenBmp, bounds) = ScreenshotService.CaptureVirtualScreen();
-            var overlay = new CaptureOverlayWindow(frozenBmp, bounds);
+            Bitmap? frozenBmp = null;
+            MonitorService.RECT bounds;
+            if (SettingsService.Current.IsRecordingMode)
+            {
+                bounds = MonitorService.GetVirtualScreenPhysicalBounds();
+            }
+            else
+            {
+                (frozenBmp, bounds) = ScreenshotService.CaptureVirtualScreen();
+            }
+
+            CaptureOverlayWindow? overlay;
+            try
+            {
+                overlay = new CaptureOverlayWindow(frozenBmp, bounds);
+            }
+            catch
+            {
+                frozenBmp?.Dispose();
+                throw;
+            }
+
             bool? ok = overlay.ShowDialog();
+            string? extractedText = overlay.ExtractedTextResult;
+            string? pickedColor = overlay.PickedColorResult;
+            var capturedScreenshot = overlay.CapturedScreenshot;
+            var screenshotAction = overlay.ScreenshotAction;
+            var resultConfig = overlay.ResultConfig;
+            var toolbarPos = overlay.ToolbarScreenDipPos;
+            overlay = null; // Allow overlay visual tree to be collected immediately
 
             if (ok != true)
             {
-                if (mainWasVisible)
-                {
-                    _mainWindow!.SyncSettingsUi();
-                    _mainWindow.Show();
-                    _mainWindow.Activate();
-                }
+                if (mainWasVisible) ShowMainWindow();
                 return;
             }
 
             // Branch 0: Text Extractor / Color Picker direct copy!
-            if (!string.IsNullOrEmpty(overlay.ExtractedTextResult))
+            if (!string.IsNullOrEmpty(extractedText))
             {
-                _trayIcon?.ShowBalloonTip(2200, "剪取工具 Plus", "已複製擷取文字至剪貼簿", Forms.ToolTipIcon.Info);
                 if (mainWasVisible) ShowMainWindow();
+                _ = Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Background, () =>
+                    _trayIcon?.ShowBalloonTip(2200, "剪取工具 Plus", "已複製擷取文字至剪貼簿", Forms.ToolTipIcon.Info));
                 return;
             }
-            if (!string.IsNullOrEmpty(overlay.PickedColorResult))
+            if (!string.IsNullOrEmpty(pickedColor))
             {
-                _trayIcon?.ShowBalloonTip(2200, "剪取工具 Plus", $"已複製色碼 {overlay.PickedColorResult} 至剪貼簿", Forms.ToolTipIcon.Info);
                 if (mainWasVisible) ShowMainWindow();
+                _ = Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Background, () =>
+                    _trayIcon?.ShowBalloonTip(2200, "剪取工具 Plus", $"已複製色碼 {pickedColor} 至剪貼簿", Forms.ToolTipIcon.Info));
                 return;
             }
 
             // Branch 1: Screenshot captured!
-            if (overlay.CapturedScreenshot != null)
+            if (capturedScreenshot != null)
             {
-                HandleScreenshotCompleted(overlay.CapturedScreenshot, overlay.ScreenshotAction, mainWasVisible);
+                HandleScreenshotCompleted(capturedScreenshot, screenshotAction, mainWasVisible);
                 return;
             }
 
             // Branch 2: Video recording confirmed!
-            if (overlay.ResultConfig != null)
+            if (resultConfig != null)
             {
                 handedOffToRecording = true;
-                _ = BeginRecordingAsync(overlay.ResultConfig, overlay.ToolbarScreenDipPos, mainWasVisible);
+                _ = BeginRecordingAsync(resultConfig, toolbarPos, mainWasVisible);
             }
         }
         catch (Exception ex)
@@ -239,7 +278,8 @@ public partial class App : Application
         {
             // "僅複製": copy to clipboard only, no auto-save, stay unobtrusive
             ScreenshotService.CopyImageToClipboard(bmp);
-            _trayIcon?.ShowBalloonTip(2000, "剪取工具 Plus", "已複製截圖至剪貼簿", Forms.ToolTipIcon.Info);
+            Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Background, () =>
+                _trayIcon?.ShowBalloonTip(2000, "剪取工具 Plus", "已複製截圖至剪貼簿", Forms.ToolTipIcon.Info));
             if (mainWasVisible) ShowMainWindow();
             return;
         }
@@ -260,22 +300,55 @@ public partial class App : Application
                 s.LastSaveAsFolder = Path.GetDirectoryName(dlg.FileName) ?? s.LastSaveAsFolder;
                 SettingsService.Save();
                 if (s.AutoCopyScreenshots) ScreenshotService.CopyImageToClipboard(bmp);
-                _mainWindow?.LoadCapturedScreenshot(bmp, isFreshCapture: false, existingPath: dlg.FileName);
-                _trayIcon?.ShowBalloonTip(2200, "剪取工具 Plus", $"已儲存至 {Path.GetFileName(dlg.FileName)}", Forms.ToolTipIcon.Info);
+                if (mainWasVisible)
+                {
+                    _mainWindow?.LoadCapturedScreenshot(bmp, isFreshCapture: false, existingPath: dlg.FileName);
+                }
+                else
+                {
+                    _lastBackgroundScreenshotPath = dlg.FileName;
+                    _mainWindow?.SetDeferredScreenshotPath(dlg.FileName);
+                }
+                string savedName = Path.GetFileName(dlg.FileName);
+                Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Background, () =>
+                    _trayIcon?.ShowBalloonTip(2200, "剪取工具 Plus", $"已儲存至 {savedName}", Forms.ToolTipIcon.Info));
             }
             if (mainWasVisible) ShowMainWindow();
             return;
         }
 
         // ScreenshotCompletionAction.Capture (direct snip when Quick Markup OFF, or "擷取" in Quick Markup)
-        // Copies to clipboard + auto-saves PNG; updates MainWindow (only pops MainWindow if it was already open, matching native Win+Shift+S!)
-        _mainWindow?.LoadCapturedScreenshot(bmp, isFreshCapture: true);
         if (mainWasVisible)
         {
-            ShowMainWindow();
+            ShowMainWindow(skipRehydrate: true);
+            _mainWindow!.LoadCapturedScreenshot(bmp, isFreshCapture: true);
         }
         else
         {
+            // Running quietly in tray: copy & auto-save without pinning bitmaps in a hidden MainWindow.
+            string? savedPath = null;
+            if (s.AutoSaveScreenshots)
+            {
+                try
+                {
+                    var dir = s.AutoSaveScreenshotsFolder;
+                    Directory.CreateDirectory(dir);
+                    var dest = Path.Combine(dir, $"螢幕擷取畫面 {DateTime.Now:yyyy-MM-dd HHmmss}.png");
+                    ScreenshotService.SavePng(bmp, dest);
+                    savedPath = dest;
+                }
+                catch { }
+            }
+            if (s.AutoCopyScreenshots)
+            {
+                ScreenshotService.CopyImageToClipboard(bmp);
+            }
+            if (!string.IsNullOrEmpty(savedPath))
+            {
+                _lastBackgroundScreenshotPath = savedPath;
+                _mainWindow?.SetDeferredScreenshotPath(savedPath);
+            }
+
             string msg = (s.AutoCopyScreenshots, s.AutoSaveScreenshots) switch
             {
                 (true, true) => "截圖已複製至剪貼簿並自動儲存",
@@ -283,7 +356,8 @@ public partial class App : Application
                 (false, true) => "截圖已自動儲存",
                 _ => "截圖完成"
             };
-            _trayIcon?.ShowBalloonTip(2000, "剪取工具 Plus", msg, Forms.ToolTipIcon.Info);
+            Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Background, () =>
+                _trayIcon?.ShowBalloonTip(2000, "剪取工具 Plus", msg, Forms.ToolTipIcon.Info));
         }
     }
 
@@ -311,10 +385,11 @@ public partial class App : Application
                     if (ReferenceEquals(_activeRecorder, activeRecorder)) _activeRecorder = null;
                     activeRecorder.Dispose();
                     _isCapturingOrRecording = false;
-                    ShowMainWindow();
-                    if (!string.IsNullOrEmpty(videoPath) && _mainWindow != null)
+                    bool hasNewVideo = !string.IsNullOrEmpty(videoPath);
+                    ShowMainWindow(skipRehydrate: hasNewVideo);
+                    if (hasNewVideo && _mainWindow != null)
                     {
-                        await _mainWindow.LoadRecordedVideoAsync(videoPath, isFreshRecording: true);
+                        await _mainWindow.LoadRecordedVideoAsync(videoPath!, isFreshRecording: true);
                     }
                     else
                     {
@@ -354,17 +429,35 @@ public partial class App : Application
         }
     }
 
-    public void ShowMainWindow()
+    public void ShowMainWindow() => ShowMainWindow(skipRehydrate: false);
+
+    public void ShowMainWindow(bool skipRehydrate)
     {
+        bool created = false;
         if (_mainWindow == null)
         {
             _mainWindow = new MainWindow();
             MainWindow = _mainWindow;
+            created = true;
+        }
+        if (skipRehydrate)
+        {
+            _lastBackgroundScreenshotPath = null;
+            _mainWindow.CancelPendingRehydrate();
+        }
+        else if (created && !string.IsNullOrEmpty(_lastBackgroundScreenshotPath) && File.Exists(_lastBackgroundScreenshotPath))
+        {
+            _mainWindow.SetDeferredScreenshotPath(_lastBackgroundScreenshotPath);
+            _lastBackgroundScreenshotPath = null;
         }
         _mainWindow.SyncSettingsUi();
         if (!_mainWindow.IsVisible) _mainWindow.Show();
         if (_mainWindow.WindowState == WindowState.Minimized) _mainWindow.WindowState = WindowState.Normal;
         _mainWindow.Activate();
+        if (!skipRehydrate)
+        {
+            _mainWindow.RehydrateOnShow();
+        }
     }
 
     private void SetupTrayIcon()
@@ -421,6 +514,7 @@ public partial class App : Application
         }
         _isCapturingOrRecording = false;
         _mainWindow?.DisposeResources();
+        OcrService.ReleaseIdleResources();
         _hotkey?.Dispose();
         if (_trayIcon != null)
         {

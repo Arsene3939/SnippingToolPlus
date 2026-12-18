@@ -20,6 +20,7 @@ public sealed class WasapiAudioMixer : IDisposable
     private const int FloatsPerChunk = FramesPerChunk * Channels;   // 960
     private const int BytesPerChunk = FloatsPerChunk * 4;           // 3840
     private const int MaxQueuedChunks = 500;                        // ~5s upper bound to prevent unbounded memory growth
+    private const int WavStreamBufferSize = 65536;
 
     public string OutputWavPath { get; }
 
@@ -36,6 +37,8 @@ public sealed class WasapiAudioMixer : IDisposable
 
     private readonly ConcurrentQueue<float[]> _sysQueue = new();
     private readonly ConcurrentQueue<float[]> _micQueue = new();
+    private int _sysQueueCount;
+    private int _micQueueCount;
 
     [DllImport("winmm.dll")]
     private static extern uint timeBeginPeriod(uint uPeriod);
@@ -59,7 +62,7 @@ public sealed class WasapiAudioMixer : IDisposable
 
         if (_enableSystem)
         {
-            _sysThread = new Thread(() => CaptureLoop(isLoopback: true, _sysQueue, token))
+            _sysThread = new Thread(() => CaptureLoop(isLoopback: true, _sysQueue, ref _sysQueueCount, token))
             {
                 IsBackground = true,
                 Name = "WASAPI-Loopback"
@@ -70,7 +73,7 @@ public sealed class WasapiAudioMixer : IDisposable
 
         if (_enableMic)
         {
-            _micThread = new Thread(() => CaptureLoop(isLoopback: false, _micQueue, token))
+            _micThread = new Thread(() => CaptureLoop(isLoopback: false, _micQueue, ref _micQueueCount, token))
             {
                 IsBackground = true,
                 Name = "WASAPI-Mic"
@@ -107,6 +110,78 @@ public sealed class WasapiAudioMixer : IDisposable
         }
     }
 
+    private sealed class FloatRingBuffer
+    {
+        private float[] _buffer;
+        private int _head;
+        private int _count;
+
+        public int Count => _count;
+
+        public FloatRingBuffer(int initialCapacity)
+        {
+            _buffer = new float[Math.Max(16, initialCapacity)];
+        }
+
+        public void Write(float[] data)
+        {
+            int len = data.Length;
+            if (len == 0) return;
+            EnsureCapacity(_count + len);
+            int tail = (_head + _count) % _buffer.Length;
+            int first = Math.Min(len, _buffer.Length - tail);
+            Array.Copy(data, 0, _buffer, tail, first);
+            if (len > first)
+                Array.Copy(data, first, _buffer, 0, len - first);
+            _count += len;
+        }
+
+        public void DiscardOldest(int count)
+        {
+            if (count <= 0) return;
+            if (count >= _count)
+            {
+                _head = 0;
+                _count = 0;
+                return;
+            }
+            _head = (_head + count) % _buffer.Length;
+            _count -= count;
+        }
+
+        public void MixAndConsume(float[] dest, int count, bool muted)
+        {
+            if (!muted)
+            {
+                int idx = _head;
+                int cap = _buffer.Length;
+                for (int i = 0; i < count; i++)
+                {
+                    dest[i] += _buffer[idx];
+                    if (++idx == cap) idx = 0;
+                }
+            }
+            DiscardOldest(count);
+        }
+
+        private void EnsureCapacity(int required)
+        {
+            if (required <= _buffer.Length) return;
+            int newCap = _buffer.Length;
+            while (newCap < required) newCap *= 2;
+            var next = new float[newCap];
+            if (_count > 0)
+            {
+                int first = Math.Min(_count, _buffer.Length - _head);
+                Array.Copy(_buffer, _head, next, 0, first);
+                if (_count > first)
+                    Array.Copy(_buffer, 0, next, first, _count - first);
+            }
+            _buffer = next;
+            _head = 0;
+        }
+    }
+
     private void MixToWavLoop(CancellationToken ct)
     {
         timeBeginPeriod(1);
@@ -115,13 +190,13 @@ public sealed class WasapiAudioMixer : IDisposable
         try
         {
             Directory.CreateDirectory(Path.GetDirectoryName(OutputWavPath)!);
-            using var fs = new FileStream(OutputWavPath, FileMode.Create, FileAccess.ReadWrite, FileShare.Read);
+            using var fs = new FileStream(OutputWavPath, FileMode.Create, FileAccess.ReadWrite, FileShare.Read, WavStreamBufferSize);
 
             // Write 44-byte placeholder IEEE Float32 WAV header
             WriteWavHeader(fs, 0);
 
-            var sysBuf = new List<float>(FloatsPerChunk * 4);
-            var micBuf = new List<float>(FloatsPerChunk * 4);
+            var sysBuf = new FloatRingBuffer(FloatsPerChunk * 16);
+            var micBuf = new FloatRingBuffer(FloatsPerChunk * 16);
             var mixFloats = new float[FloatsPerChunk];
             var mixBytes = new byte[BytesPerChunk];
 
@@ -141,32 +216,26 @@ public sealed class WasapiAudioMixer : IDisposable
                 // Catch up cleanly if OS rescheduled briefly
                 while (sw.Elapsed.TotalMilliseconds >= (chunksWritten + 1) * (double)ChunkMs && !ct.IsCancellationRequested)
                 {
-                    while (_sysQueue.TryDequeue(out var s)) sysBuf.AddRange(s);
-                    while (_micQueue.TryDequeue(out var m)) micBuf.AddRange(m);
-                    if (sysBuf.Count > FloatsPerChunk * 12) sysBuf.RemoveRange(0, sysBuf.Count - FloatsPerChunk * 4);
-                    if (micBuf.Count > FloatsPerChunk * 12) micBuf.RemoveRange(0, micBuf.Count - FloatsPerChunk * 4);
+                    while (_sysQueue.TryDequeue(out var s))
+                    {
+                        Interlocked.Decrement(ref _sysQueueCount);
+                        sysBuf.Write(s);
+                    }
+                    while (_micQueue.TryDequeue(out var m))
+                    {
+                        Interlocked.Decrement(ref _micQueueCount);
+                        micBuf.Write(m);
+                    }
+                    if (sysBuf.Count > FloatsPerChunk * 12) sysBuf.DiscardOldest(sysBuf.Count - FloatsPerChunk * 4);
+                    if (micBuf.Count > FloatsPerChunk * 12) micBuf.DiscardOldest(micBuf.Count - FloatsPerChunk * 4);
 
                     Array.Clear(mixFloats);
 
                     if (sysBuf.Count >= FloatsPerChunk)
-                    {
-                        if (!SystemAudioMuted)
-                        {
-                            for (int i = 0; i < FloatsPerChunk; i++)
-                                mixFloats[i] += sysBuf[i];
-                        }
-                        sysBuf.RemoveRange(0, FloatsPerChunk);
-                    }
+                        sysBuf.MixAndConsume(mixFloats, FloatsPerChunk, SystemAudioMuted);
 
                     if (micBuf.Count >= FloatsPerChunk)
-                    {
-                        if (!MicMuted)
-                        {
-                            for (int i = 0; i < FloatsPerChunk; i++)
-                                mixFloats[i] += micBuf[i];
-                        }
-                        micBuf.RemoveRange(0, FloatsPerChunk);
-                    }
+                        micBuf.MixAndConsume(mixFloats, FloatsPerChunk, MicMuted);
 
                     for (int i = 0; i < FloatsPerChunk; i++)
                     {
@@ -217,7 +286,7 @@ public sealed class WasapiAudioMixer : IDisposable
         bw.Write(dataSize);
     }
 
-    private static void CaptureLoop(bool isLoopback, ConcurrentQueue<float[]> queue, CancellationToken ct)
+    private static void CaptureLoop(bool isLoopback, ConcurrentQueue<float[]> queue, ref int queueCount, CancellationToken ct)
     {
         IMMDeviceEnumerator? enumerator = null;
         IMMDevice? device = null;
@@ -289,8 +358,12 @@ public sealed class WasapiAudioMixer : IDisposable
                         {
                             Marshal.Copy(dataPtr, chunk, 0, floatCount);
                         }
-                        while (queue.Count >= MaxQueuedChunks) queue.TryDequeue(out _);
+                        while (Volatile.Read(ref queueCount) >= MaxQueuedChunks && queue.TryDequeue(out _))
+                        {
+                            Interlocked.Decrement(ref queueCount);
+                        }
                         queue.Enqueue(chunk);
+                        Interlocked.Increment(ref queueCount);
                         capture.ReleaseBuffer(numFrames);
                         gotAny = true;
                     }

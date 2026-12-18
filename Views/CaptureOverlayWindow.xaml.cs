@@ -83,6 +83,30 @@ public partial class CaptureOverlayWindow : Window
     private WriteableBitmap? _loupeBitmap;
     private readonly byte[] _loupePixels = new byte[11 * 11 * 4];
     private readonly byte[] _loupeRowBuf = new byte[11 * 4];
+    private readonly SolidColorBrush _cpSwatchBrush = new(Colors.White);
+    private bool _selectionVisualsDirty;
+    private bool _colorPickerDirty;
+    private System.Windows.Point _pendingColorDip;
+    private int _lastBadgePhysW = -1;
+    private int _lastBadgePhysH = -1;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct DwmMargins
+    {
+        public int Left, Right, Top, Bottom;
+    }
+
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmExtendFrameIntoClientArea(IntPtr hWnd, ref DwmMargins pMarInset);
+
+    private const uint WDA_NONE = 0x00000000;
+    private const uint WDA_EXCLUDEFROMCAPTURE = 0x00000011;
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool SetWindowDisplayAffinity(IntPtr hWnd, uint dwAffinity);
+
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmFlush();
 
     // Live Markup tool state
     private string _activeLmTool = "Pen"; // Pen, Highlighter, Eraser, Shapes
@@ -104,6 +128,9 @@ public partial class CaptureOverlayWindow : Window
     private readonly Stack<MarkupHistoryItem> _redoStack = new();
 
     private List<WindowSnapRect> _windows = new();
+    private bool _windowsLoaded;
+    private bool _windowsLoading;
+    private bool _isClosed;
     private List<MonitorInfo> _monitors = new();
     private Bitmap? _frozenBitmap;
     private MonitorService.RECT _virtPhys;
@@ -126,24 +153,30 @@ public partial class CaptureOverlayWindow : Window
     {
         InitializeComponent();
 
+        var s = SettingsService.Current;
+        _isRecordingMode = s.IsRecordingMode;
+        _quickMarkupEnabled = s.QuickMarkupEnabled;
+        _captureMode = s.GetActiveCaptureMode(_isRecordingMode);
+
         if (preCapturedScreen != null && preCapturedBounds.HasValue)
         {
             _frozenBitmap = preCapturedScreen;
             _virtPhys = preCapturedBounds.Value;
+            if (!_isRecordingMode)
+                FrozenScreenImage.Source = ScreenshotService.ToBitmapSource(_frozenBitmap);
+        }
+        else if (_isRecordingMode)
+        {
+            // Recording mode does not display the frozen screenshot; defer GDI BitBlt unless user switches to screenshot/OCR/color-picker.
+            _virtPhys = preCapturedBounds ?? MonitorService.GetVirtualScreenPhysicalBounds();
         }
         else
         {
             var (bmp, bounds) = ScreenshotService.CaptureVirtualScreen();
             _frozenBitmap = bmp;
             _virtPhys = bounds;
+            FrozenScreenImage.Source = ScreenshotService.ToBitmapSource(_frozenBitmap);
         }
-
-        FrozenScreenImage.Source = ScreenshotService.ToBitmapSource(_frozenBitmap);
-
-        var s = SettingsService.Current;
-        _isRecordingMode = s.IsRecordingMode;
-        _quickMarkupEnabled = s.QuickMarkupEnabled;
-        _captureMode = s.GetActiveCaptureMode(_isRecordingMode);
 
         QuickMarkupToggleBtn.IsChecked = _quickMarkupEnabled;
         MicToggle.IsChecked = s.IncludeMicrophoneByDefault;
@@ -192,25 +225,77 @@ public partial class CaptureOverlayWindow : Window
         {
             RefreshOverlayScale();
 
-            _windows = MonitorService.GetVisibleWindows(new WindowInteropHelper(this).Handle);
             _monitors = MonitorService.GetMonitors();
+            if (_captureMode == 1)
+                EnsureVisibleWindowsLoaded();
 
             ApplyLmTool("Pen");
             ApplyModeUi();
+            CompositionTarget.Rendering -= OnCompositionTargetRendering;
+            CompositionTarget.Rendering += OnCompositionTargetRendering;
             Activate();
             Focus();
         };
 
         Closed += (_, _) =>
         {
+            _isClosed = true;
+            CompositionTarget.Rendering -= OnCompositionTargetRendering;
             StopOcrScanningAnimation();
             try { _ocrCts?.Cancel(); _ocrCts?.Dispose(); } catch { }
             _ocrCts = null;
             try { _countdownCts?.Cancel(); _countdownCts?.Dispose(); } catch { }
             _countdownCts = null;
+            ClearOcrOverlayResults();
+            _isReplayingHistory = true;
+            OverlayInkCanvas.Strokes.Clear();
+            _isReplayingHistory = false;
+            OverlayShapesCanvas.Children.Clear();
+            _undoStack.Clear();
+            _redoStack.Clear();
+            _freeformDipPts.Clear();
+            _windows.Clear();
+            _monitors.Clear();
+            FrozenScreenImage.Source = null;
+            CpLoupeImage.Source = null;
+            _loupeBitmap = null;
             _frozenBitmap?.Dispose();
             _frozenBitmap = null;
         };
+    }
+
+    protected override void OnSourceInitialized(EventArgs e)
+    {
+        try
+        {
+            var hwnd = new WindowInteropHelper(this).Handle;
+            if (hwnd != IntPtr.Zero)
+            {
+                var source = HwndSource.FromHwnd(hwnd);
+                if (source?.CompositionTarget != null)
+                {
+                    source.CompositionTarget.BackgroundColor = Colors.Transparent;
+                }
+                var margins = new DwmMargins { Left = -1, Right = -1, Top = -1, Bottom = -1 };
+                DwmExtendFrameIntoClientArea(hwnd, ref margins);
+            }
+        }
+        catch { }
+        base.OnSourceInitialized(e);
+    }
+
+    private void OnCompositionTargetRendering(object? sender, EventArgs e)
+    {
+        if (_selectionVisualsDirty)
+        {
+            _selectionVisualsDirty = false;
+            UpdateSelectionVisuals();
+        }
+        if (_colorPickerDirty && _subMode == OverlaySubMode.ColorPicker)
+        {
+            _colorPickerDirty = false;
+            UpdateColorPickerAtDip(_pendingColorDip);
+        }
     }
 
     private void RefreshOverlayScale()
@@ -236,8 +321,86 @@ public partial class CaptureOverlayWindow : Window
         RefreshOverlayScale();
     }
 
+    private void EnsureFrozenScreenCaptured()
+    {
+        if (_frozenBitmap != null)
+        {
+            FrozenScreenImage.Source ??= ScreenshotService.ToBitmapSource(_frozenBitmap);
+            return;
+        }
+
+        // Started in Recording mode without a frozen frame: exclude overlay from capture without calling Hide()
+        // (calling Hide() on a modal ShowDialog() window terminates the dialog loop and breaks DialogResult).
+        IntPtr hwnd = new WindowInteropHelper(this).Handle;
+        bool excludedByAffinity = false;
+        bool hidRootOpacity = false;
+        try
+        {
+            if (IsVisible && hwnd != IntPtr.Zero)
+            {
+                excludedByAffinity = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+                if (!excludedByAffinity)
+                {
+                    RootGrid.Opacity = 0;
+                    hidRootOpacity = true;
+                    Dispatcher.Invoke(() => { }, System.Windows.Threading.DispatcherPriority.Render);
+                }
+                try
+                {
+                    if (DwmFlush() != 0 || DwmFlush() != 0)
+                        Thread.Sleep(32);
+                }
+                catch
+                {
+                    Thread.Sleep(32);
+                }
+            }
+
+            var (bmp, bounds) = ScreenshotService.CaptureVirtualScreen();
+            _frozenBitmap = bmp;
+            _virtPhys = bounds;
+            FrozenScreenImage.Source = ScreenshotService.ToBitmapSource(_frozenBitmap);
+        }
+        finally
+        {
+            if (excludedByAffinity && hwnd != IntPtr.Zero)
+            {
+                try { SetWindowDisplayAffinity(hwnd, WDA_NONE); } catch { }
+            }
+            if (hidRootOpacity)
+            {
+                RootGrid.Opacity = 1.0;
+            }
+        }
+    }
+
+    private void EnsureVisibleWindowsLoaded()
+    {
+        if (_windowsLoaded || _windowsLoading) return;
+        var hwnd = new WindowInteropHelper(this).Handle;
+        if (hwnd == IntPtr.Zero) return;
+        _windowsLoading = true;
+        _ = Task.Run(() => MonitorService.GetVisibleWindows(hwnd)).ContinueWith(t =>
+        {
+            Dispatcher.BeginInvoke(() =>
+            {
+                _windowsLoading = false;
+                if (_isClosed) return;
+                if (t.Status == TaskStatus.RanToCompletion && t.Result != null)
+                {
+                    _windows = t.Result;
+                    _windowsLoaded = true;
+                }
+            });
+        });
+    }
+
     private void ApplyModeUi()
     {
+        if (!_isRecordingMode)
+            EnsureFrozenScreenCaptured();
+        if (_captureMode == 1)
+            EnsureVisibleWindowsLoaded();
         _updatingUi = true;
 
         ExitLiveMarkupStage(clearSelection: false);
@@ -348,9 +511,14 @@ public partial class CaptureOverlayWindow : Window
     {
         if (!_inLiveMarkupStage || _selectionDip.IsEmpty) return;
 
-        LiveMarkupToolbarRoot.Measure(new System.Windows.Size(double.PositiveInfinity, double.PositiveInfinity));
-        double barW = LiveMarkupToolbarRoot.DesiredSize.Width;
-        double barH = LiveMarkupToolbarRoot.DesiredSize.Height;
+        double barW = LiveMarkupToolbarRoot.ActualWidth;
+        double barH = LiveMarkupToolbarRoot.ActualHeight;
+        if (barW < 1 || barH < 1)
+        {
+            LiveMarkupToolbarRoot.Measure(new System.Windows.Size(double.PositiveInfinity, double.PositiveInfinity));
+            barW = LiveMarkupToolbarRoot.DesiredSize.Width;
+            barH = LiveMarkupToolbarRoot.DesiredSize.Height;
+        }
 
         var mon = FindMonitorAtDip(new System.Windows.Point(_selectionDip.Left + _selectionDip.Width / 2, _selectionDip.Top + _selectionDip.Height / 2));
         double monLeft = mon != null ? (mon.Left - _virtPhys.Left) / _dpiX : 0;
@@ -427,10 +595,21 @@ public partial class CaptureOverlayWindow : Window
 
     private void UpdateSelectionVisuals()
     {
-        var fullRect = new RectangleGeometry(new Rect(0, 0, ActualWidth, ActualHeight));
+        _selectionVisualsDirty = false;
+        double fullW = Math.Max(0, ActualWidth);
+        double fullH = Math.Max(0, ActualHeight);
+
         if (_selectionDip.IsEmpty || _selectionDip.Width < 8 || _selectionDip.Height < 8)
         {
-            DimOverlayPath.Data = fullRect;
+            Canvas.SetLeft(DimTop, 0);
+            Canvas.SetTop(DimTop, 0);
+            DimTop.Width = fullW;
+            DimTop.Height = fullH;
+            DimTop.Visibility = Visibility.Visible;
+            DimBottom.Visibility = Visibility.Collapsed;
+            DimLeft.Visibility = Visibility.Collapsed;
+            DimRight.Visibility = Visibility.Collapsed;
+
             SelectionBorder.Visibility = Visibility.Collapsed;
             SizeBadge.Visibility = Visibility.Collapsed;
             SetHandlesVisibility(Visibility.Collapsed);
@@ -440,8 +619,36 @@ public partial class CaptureOverlayWindow : Window
         }
 
         HelperTextBlock.Visibility = Visibility.Collapsed;
-        var hole = new RectangleGeometry(_selectionDip);
-        DimOverlayPath.Data = new CombinedGeometry(GeometryCombineMode.Exclude, fullRect, hole);
+
+        double selL = Math.Clamp(_selectionDip.Left, 0, fullW);
+        double selT = Math.Clamp(_selectionDip.Top, 0, fullH);
+        double selR = Math.Clamp(_selectionDip.Right, selL, fullW);
+        double selB = Math.Clamp(_selectionDip.Bottom, selT, fullH);
+        double selH = selB - selT;
+
+        Canvas.SetLeft(DimTop, 0);
+        Canvas.SetTop(DimTop, 0);
+        DimTop.Width = fullW;
+        DimTop.Height = selT;
+        DimTop.Visibility = selT > 0 ? Visibility.Visible : Visibility.Collapsed;
+
+        Canvas.SetLeft(DimBottom, 0);
+        Canvas.SetTop(DimBottom, selB);
+        DimBottom.Width = fullW;
+        DimBottom.Height = Math.Max(0, fullH - selB);
+        DimBottom.Visibility = fullH - selB > 0 ? Visibility.Visible : Visibility.Collapsed;
+
+        Canvas.SetLeft(DimLeft, 0);
+        Canvas.SetTop(DimLeft, selT);
+        DimLeft.Width = selL;
+        DimLeft.Height = selH;
+        DimLeft.Visibility = (selL > 0 && selH > 0) ? Visibility.Visible : Visibility.Collapsed;
+
+        Canvas.SetLeft(DimRight, selR);
+        Canvas.SetTop(DimRight, selT);
+        DimRight.Width = Math.Max(0, fullW - selR);
+        DimRight.Height = selH;
+        DimRight.Visibility = (fullW - selR > 0 && selH > 0) ? Visibility.Visible : Visibility.Collapsed;
 
         SelectionBorder.Visibility = Visibility.Visible;
         Canvas.SetLeft(SelectionBorder, _selectionDip.Left);
@@ -463,7 +670,12 @@ public partial class CaptureOverlayWindow : Window
 
         int physW = Math.Max(1, (int)Math.Round(_selectionDip.Width * _dpiX));
         int physH = Math.Max(1, (int)Math.Round(_selectionDip.Height * _dpiY));
-        SizeBadgeText.Text = $"{physW} × {physH}";
+        if (physW != _lastBadgePhysW || physH != _lastBadgePhysH)
+        {
+            _lastBadgePhysW = physW;
+            _lastBadgePhysH = physH;
+            SizeBadgeText.Text = $"{physW} × {physH}";
+        }
         SizeBadge.Visibility = _inLiveMarkupStage ? Visibility.Collapsed : Visibility.Visible;
         double badgeTop = _selectionDip.Top - 28;
         if (badgeTop < 4) badgeTop = _selectionDip.Bottom + 6;
@@ -522,10 +734,9 @@ public partial class CaptureOverlayWindow : Window
         {
             UpdateColorPickerAtDip(pos);
             string formatted = FormatColor(_hoveredColor, _colorPickerFormat);
-            TrySetClipboardText(formatted);
+            ClipboardService.TrySetText(formatted);
             PickedColorResult = formatted;
             DialogResult = true;
-            Close();
             return;
         }
 
@@ -676,11 +887,13 @@ public partial class CaptureOverlayWindow : Window
             {
                 RootGrid.Cursor = Cursors.Arrow;
                 ColorPickerLoupe.Visibility = Visibility.Collapsed;
+                _colorPickerDirty = false;
                 return;
             }
             RootGrid.Cursor = Cursors.Cross;
             ColorPickerLoupe.Visibility = Visibility.Visible;
-            UpdateColorPickerAtDip(pos);
+            _pendingColorDip = pos;
+            _colorPickerDirty = true;
             return;
         }
 
@@ -799,7 +1012,7 @@ public partial class CaptureOverlayWindow : Window
             _selectionDip = ClampRect(new Rect(l, t, Math.Max(32, r - l), Math.Max(32, b - t)));
         }
 
-        UpdateSelectionVisuals();
+        _selectionVisualsDirty = true;
     }
 
     private void RootGrid_MouseLeftButtonUp(object sender, MouseButtonEventArgs e)
@@ -1482,12 +1695,14 @@ public partial class CaptureOverlayWindow : Window
 
     private void EnterTextExtractorMode()
     {
+        EnsureFrozenScreenCaptured();
+        OcrService.WarmUpAsync();
         ExitLiveMarkupStage(clearSelection: true);
         _subMode = OverlaySubMode.TextExtractor;
         ClearOcrOverlayResults();
 
         FrozenScreenImage.Visibility = Visibility.Visible;
-        DimOverlayPath.Visibility = Visibility.Visible;
+        DimOverlayCanvas.Visibility = Visibility.Visible;
         FloatingToolbar.Visibility = Visibility.Collapsed;
         ColorPickerToolbar.Visibility = Visibility.Collapsed;
         ColorPickerLoupe.Visibility = Visibility.Collapsed;
@@ -1660,7 +1875,7 @@ public partial class CaptureOverlayWindow : Window
     {
         if (_ocrScanStoryboard != null)
         {
-            try { _ocrScanStoryboard.Stop(this); } catch { }
+            try { _ocrScanStoryboard.Remove(this); } catch { }
             _ocrScanStoryboard = null;
         }
         if (OcrScanningBorder != null)
@@ -1751,10 +1966,13 @@ public partial class CaptureOverlayWindow : Window
             if (hit)
             {
                 _selectedOcrTokens.Add(token);
-                token.Visual.Background = OcrBoxSelectedBg;
-                token.Visual.BorderBrush = OcrBoxSelectedBorder;
+                if (!ReferenceEquals(token.Visual.Background, OcrBoxSelectedBg))
+                {
+                    token.Visual.Background = OcrBoxSelectedBg;
+                    token.Visual.BorderBrush = OcrBoxSelectedBorder;
+                }
             }
-            else
+            else if (!ReferenceEquals(token.Visual.Background, OcrBoxNormalBg))
             {
                 token.Visual.Background = OcrBoxNormalBg;
                 token.Visual.BorderBrush = OcrBoxNormalBorder;
@@ -1829,10 +2047,9 @@ public partial class CaptureOverlayWindow : Window
         string text = OcrService.FormatJoinedText(groupedLines, SettingsService.Current.OcrRemoveLineBreaks);
         if (string.IsNullOrEmpty(text)) return;
 
-        TrySetClipboardText(text);
+        ClipboardService.TrySetText(text);
         ExtractedTextResult = text;
         DialogResult = true;
-        Close();
     }
 
     private void CopyAllOcrTextAndClose(OcrRecognitionResult result)
@@ -1842,26 +2059,9 @@ public partial class CaptureOverlayWindow : Window
             SettingsService.Current.OcrRemoveLineBreaks);
         if (string.IsNullOrEmpty(text)) return;
 
-        TrySetClipboardText(text);
+        ClipboardService.TrySetText(text);
         ExtractedTextResult = text;
         DialogResult = true;
-        Close();
-    }
-
-    private static void TrySetClipboardText(string text)
-    {
-        for (int attempt = 0; attempt < 3; attempt++)
-        {
-            try
-            {
-                Clipboard.SetDataObject(text, true);
-                return;
-            }
-            catch
-            {
-                Thread.Sleep(25);
-            }
-        }
     }
 
     private void ClearOcrOverlayResults()
@@ -1893,12 +2093,13 @@ public partial class CaptureOverlayWindow : Window
 
     private void EnterColorPickerMode()
     {
+        EnsureFrozenScreenCaptured();
         ExitLiveMarkupStage(clearSelection: true);
         ClearOcrOverlayResults();
         _subMode = OverlaySubMode.ColorPicker;
 
         FrozenScreenImage.Visibility = Visibility.Visible;
-        DimOverlayPath.Visibility = Visibility.Collapsed;
+        DimOverlayCanvas.Visibility = Visibility.Collapsed;
         SelectionBorder.Visibility = Visibility.Collapsed;
         SizeBadge.Visibility = Visibility.Collapsed;
         HelperTextBlock.Visibility = Visibility.Collapsed;
@@ -1915,13 +2116,17 @@ public partial class CaptureOverlayWindow : Window
         CpFormatComboBox.SelectedIndex = _colorPickerFormat switch { "RGB" => 1, "HSL" => 2, _ => 0 };
         _updatingUi = false;
 
+        CpToolbarSwatch.Background = _cpSwatchBrush;
+        CpLoupeSwatch.Background = _cpSwatchBrush;
         ColorPickerToolbar.Visibility = Visibility.Visible;
         PositionSubModeToolbar(ColorPickerToolbar);
-        ColorPickerLoupe.Visibility = Visibility.Visible;
-        RootGrid.Cursor = Cursors.Cross;
 
         var curPos = Mouse.GetPosition(RootGrid);
-        UpdateColorPickerAtDip(curPos);
+        bool overToolbar = ColorPickerToolbar.IsMouseOver;
+        ColorPickerLoupe.Visibility = overToolbar ? Visibility.Collapsed : Visibility.Visible;
+        RootGrid.Cursor = overToolbar ? Cursors.Arrow : Cursors.Cross;
+        if (!overToolbar)
+            UpdateColorPickerAtDip(curPos);
     }
 
     private void CpBackBtn_Click(object sender, RoutedEventArgs e) => ExitSubModeToNormal();
@@ -2033,10 +2238,7 @@ public partial class CaptureOverlayWindow : Window
 
     private void UpdateColorPickerReadout()
     {
-        var brush = new SolidColorBrush(_hoveredColor);
-        brush.Freeze();
-        CpToolbarSwatch.Background = brush;
-        CpLoupeSwatch.Background = brush;
+        _cpSwatchBrush.Color = _hoveredColor;
 
         string formatted = FormatColor(_hoveredColor, _colorPickerFormat);
         CpToolbarColorText.Text = formatted;
@@ -2090,7 +2292,7 @@ public partial class CaptureOverlayWindow : Window
         TextExtractorToolbar.Visibility = Visibility.Collapsed;
         ColorPickerToolbar.Visibility = Visibility.Collapsed;
         ColorPickerLoupe.Visibility = Visibility.Collapsed;
-        DimOverlayPath.Visibility = Visibility.Visible;
+        DimOverlayCanvas.Visibility = Visibility.Visible;
         FloatingToolbar.Visibility = Visibility.Visible;
         ApplyModeUi();
     }
@@ -2122,8 +2324,16 @@ public partial class CaptureOverlayWindow : Window
     {
         int px = _virtPhys.Left + (int)Math.Round(posDip.X * _dpiX);
         int py = _virtPhys.Top + (int)Math.Round(posDip.Y * _dpiY);
-        return _monitors.FirstOrDefault(m => px >= m.Left && px <= m.Right && py >= m.Top && py <= m.Bottom)
-               ?? _monitors.FirstOrDefault(m => m.IsPrimary);
+        MonitorInfo? primary = null;
+        for (int i = 0; i < _monitors.Count; i++)
+        {
+            var m = _monitors[i];
+            if (px >= m.Left && px <= m.Right && py >= m.Top && py <= m.Bottom)
+                return m;
+            if (m.IsPrimary)
+                primary = m;
+        }
+        return primary;
     }
 
     private static bool IsDescendantOf(DependencyObject? node, DependencyObject ancestor)

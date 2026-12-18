@@ -2,7 +2,6 @@
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         WindowStyle="None"
-        AllowsTransparency="True"
         Background="Transparent"
         Topmost="True"
         ShowInTaskbar="False"
@@ -16,10 +15,16 @@
           MouseLeftButtonUp="RootGrid_MouseLeftButtonUp">
 
         <!-- Frozen desktop bitmap (visible in Screenshot mode, hidden in Recording mode so live screen shows!) -->
-        <Image x:Name="FrozenScreenImage" Stretch="Fill" Visibility="Collapsed" IsHitTestVisible="False"/>
+        <Image x:Name="FrozenScreenImage" Stretch="Fill" Visibility="Collapsed" IsHitTestVisible="False"
+               RenderOptions.BitmapScalingMode="NearestNeighbor"/>
 
-        <!-- Native SmokeOverlayBrush with transparent cutout -->
-        <Path x:Name="DimOverlayPath" Fill="{StaticResource SmokeOverlayBrush}" IsHitTestVisible="False"/>
+        <!-- Native SmokeOverlayBrush 4-band cutout (zero CombinedGeometry CSG tessellation per MouseMove) -->
+        <Canvas x:Name="DimOverlayCanvas" IsHitTestVisible="False" UseLayoutRounding="True" SnapsToDevicePixels="True">
+            <Rectangle x:Name="DimTop" Fill="{StaticResource SmokeOverlayBrush}" IsHitTestVisible="False"/>
+            <Rectangle x:Name="DimBottom" Fill="{StaticResource SmokeOverlayBrush}" IsHitTestVisible="False" Visibility="Collapsed"/>
+            <Rectangle x:Name="DimLeft" Fill="{StaticResource SmokeOverlayBrush}" IsHitTestVisible="False" Visibility="Collapsed"/>
+            <Rectangle x:Name="DimRight" Fill="{StaticResource SmokeOverlayBrush}" IsHitTestVisible="False" Visibility="Collapsed"/>
+        </Canvas>
 
         <!-- Window / Monitor Hover Highlight -->
         <Border x:Name="WindowHoverBorder" Visibility="Collapsed" IsHitTestVisible="False"
@@ -283,7 +288,7 @@
             <StackPanel x:Name="LiveMarkupToolbarRoot" Visibility="Collapsed">
                 <!-- Row 1: Main Live Markup Pill -->
                 <Border x:Name="LiveMarkupMainPill"
-                        Background="{StaticResource AcrylicPillBrush}"
+                            Background="{StaticResource AcrylicPillBrush}"
                         BorderBrush="{StaticResource BorderStrongBrush}" BorderThickness="1"
                         CornerRadius="8" Padding="8,6">
                     <Border.Effect>
@@ -560,12 +565,10 @@
 
             <!-- ==================== COLOR PICKER MAGNIFIER LOUPE ==================== -->
             <StackPanel x:Name="ColorPickerLoupe" Visibility="Collapsed" IsHitTestVisible="False">
-                <Border Width="118" Height="118" CornerRadius="59"
-                        Background="#FF1C1C1C" BorderBrush="{StaticResource BorderStrongBrush}" BorderThickness="2"
+                <Border Width="120" Height="120" CornerRadius="60"
+                        Background="#FF1C1C1C" BorderBrush="#CC000000" BorderThickness="1.5"
                         HorizontalAlignment="Center">
-                    <Border.Effect>
-                        <DropShadowEffect BlurRadius="18" ShadowDepth="4" Opacity="0.65" Color="Black"/>
-                    </Border.Effect>
+                    <Border CornerRadius="59" BorderBrush="{StaticResource BorderStrongBrush}" BorderThickness="1.5">
                     <Grid ClipToBounds="True">
                         <Grid.Clip>
                             <EllipseGeometry Center="57,57" RadiusX="57" RadiusY="57"/>
@@ -578,12 +581,10 @@
                             <Border BorderBrush="#CC000000" BorderThickness="1"/>
                         </Border>
                     </Grid>
+                    </Border>
                 </Border>
                 <Border Background="{StaticResource AcrylicPillBrush}" BorderBrush="{StaticResource BorderStrongBrush}"
                         BorderThickness="1" CornerRadius="6" Padding="8,4" Margin="0,6,0,0" HorizontalAlignment="Center">
-                    <Border.Effect>
-                        <DropShadowEffect BlurRadius="12" ShadowDepth="3" Opacity="0.55" Color="Black"/>
-                    </Border.Effect>
                     <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                         <Border x:Name="CpLoupeSwatch" Width="14" Height="14" CornerRadius="3"
                                 Background="#FFFFFFFF" BorderBrush="#80FFFFFF" BorderThickness="1" Margin="0,0,7,0"/>

@@ -2,6 +2,8 @@ using System.Collections.Specialized;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
+using System.Runtime;
+using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Ink;
@@ -42,6 +44,12 @@ public partial class MainWindow : Window
     private BitmapSource? _currentScreenshot;
     private string _currentScreenshotPath = "";
     private bool _isShowingScreenshot;
+    private bool _needsRehydrateOnShow;
+    private long _videoLoadGeneration;
+    private CancellationTokenSource? _idleTrimCts;
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool SetProcessWorkingSetSizeEx(IntPtr hProcess, IntPtr dwMinimumWorkingSetSize, IntPtr dwMaximumWorkingSetSize, uint flags);
     private Color _penColor = Color.FromRgb(0xFF, 0x3B, 0x30);
     private Color _hiColor = Color.FromRgb(0xFF, 0xD6, 0x0A);
     private bool _isReplayingInkHistory;
@@ -207,10 +215,23 @@ public partial class MainWindow : Window
 
     public void LoadCapturedScreenshot(BitmapSource bmp, bool isFreshCapture, string? existingPath = null)
     {
+        CancelIdleMemoryTrim();
+        _needsRehydrateOnShow = false;
         SettingsFullPage.Visibility = Visibility.Collapsed;
         MainContentPage.Visibility = Visibility.Visible;
 
         CloseVideoPlayerInternal();
+        CleanupProxyFile();
+        _frameCache.Clear();
+        FramePreviewImage.Source = null;
+        FilmstripGrid.Children.Clear();
+        _videoLoadGeneration++;
+        _isTrimMode = false;
+        _currentVideoPath = "";
+        _originalVideoPath = "";
+        _activePlaybackPath = "";
+        _videoInfo = null;
+        _originalVideoInfo = null;
         ResetVideoPreviewZoom();
 
         ExitOcrMode();
@@ -297,11 +318,24 @@ public partial class MainWindow : Window
     {
         if (!File.Exists(path)) return;
 
-        // Close Settings & Screenshot view if open
+        CancelIdleMemoryTrim();
+        _needsRehydrateOnShow = false;
+
+        // Close Settings & Screenshot view if open and release screenshot memory
         SettingsFullPage.Visibility = Visibility.Collapsed;
         MainContentPage.Visibility = Visibility.Visible;
         ExitOcrMode();
         _isShowingScreenshot = false;
+        _currentScreenshot = null;
+        _currentScreenshotPath = "";
+        ScreenshotImage.Source = null;
+        _updatingUi = true;
+        ScreenshotInkCanvas.Strokes.Clear();
+        _inkUndoStack.Clear();
+        _inkRedoStack.Clear();
+        _savedInkAnchor = null;
+        UpdateInkUndoRedoButtons();
+        _updatingUi = false;
         ScreenshotStageGrid.Visibility = Visibility.Collapsed;
         AnnotationToolbar.Visibility = Visibility.Collapsed;
 
@@ -316,7 +350,7 @@ public partial class MainWindow : Window
                 var dir = SettingsService.Current.AutoSaveFolder;
                 Directory.CreateDirectory(dir);
                 var dest = Path.Combine(dir, $"螢幕錄製 {DateTime.Now:yyyy-MM-dd HHmmss}.mp4");
-                File.Copy(path, dest, overwrite: true);
+                await Task.Run(() => File.Copy(path, dest, overwrite: true));
                 activePath = dest;
             }
             catch { }
@@ -415,10 +449,14 @@ public partial class MainWindow : Window
 
     private async Task LoadVideoIntoPlayerAsync(string path, VideoInfo? preProbed = null, int initialFrame = 0, bool loadFilmstrip = false)
     {
+        long myGen = ++_videoLoadGeneration;
         CloseVideoPlayerInternal();
 
+        var probedInfo = preProbed ?? await FrameCacheService.ProbeAsync(path);
+        if (_videoLoadGeneration != myGen) return;
+
         _currentVideoPath = path;
-        _videoInfo = preProbed ?? await FrameCacheService.ProbeAsync(path);
+        _videoInfo = probedInfo;
         _frameCache.LoadVideo(_videoInfo);
 
         if (!_isTrimMode)
@@ -438,6 +476,7 @@ public partial class MainWindow : Window
         UpdateExportEstimate();
 
         await ShowExactFrameAsync(_currentFrame);
+        if (_videoLoadGeneration != myGen) return;
 
         if (loadFilmstrip)
         {
@@ -505,12 +544,13 @@ public partial class MainWindow : Window
         try
         {
             // During active rapid mouse dragging, briefly coalesce (18ms) so we only decode the latest cursor position
-            if (_dragMode != TimelineDragMode.None)
+            bool isDragging = _dragMode != TimelineDragMode.None;
+            if (isDragging)
             {
                 await Task.Delay(18, ct);
             }
 
-            var bmp = await _frameCache.GetFrameAsync(_currentFrame, ct);
+            var bmp = await _frameCache.GetFrameAsync(_currentFrame, ct, singleFrame: isDragging);
             if (!ct.IsCancellationRequested && bmp != null && !_isPlaying)
             {
                 FramePreviewImage.Source = bmp;
@@ -560,12 +600,13 @@ public partial class MainWindow : Window
 
         try
         {
-            if (_dragMode != TimelineDragMode.None)
+            bool isDragging = _dragMode != TimelineDragMode.None;
+            if (isDragging)
             {
                 await Task.Delay(18, ct);
             }
 
-            var bmp = await _frameCache.GetFrameAsync(target, ct);
+            var bmp = await _frameCache.GetFrameAsync(target, ct, singleFrame: isDragging);
             if (!ct.IsCancellationRequested && bmp != null && !_isPlaying)
             {
                 FramePreviewImage.Source = bmp;
@@ -772,6 +813,9 @@ public partial class MainWindow : Window
             : VideoPlayer.Position.TotalSeconds;
         int f = _videoInfo.TimeToFrame(posSec);
 
+        int prevFrame = _currentFrame;
+        double prevViewStart = _timelineViewStart;
+
         if (_isTrimMode)
         {
             if (f >= _trimEndFrame)
@@ -792,9 +836,12 @@ public partial class MainWindow : Window
             _currentFrame = Math.Clamp(f, 0, Math.Max(0, _videoInfo.TotalFrames - 1));
         }
 
-        _lastDisplayedFrame = _currentFrame;
-        UpdateHudAndCounters();
-        UpdateTimelineVisuals();
+        if (_currentFrame != prevFrame || Math.Abs(_timelineViewStart - prevViewStart) > 1e-6)
+        {
+            _lastDisplayedFrame = _currentFrame;
+            UpdateHudAndCounters();
+            UpdateTimelineVisuals();
+        }
 
         if (_isHighSpeedPlayback)
         {
@@ -1027,6 +1074,7 @@ public partial class MainWindow : Window
     {
         StopPlaybackInternal();
         SetTrimMode(false);
+        FilmstripGrid.Children.Clear();
 
         // Return PlaybackView to the latest applied trimmed video (or original if never trimmed)
         if (!string.IsNullOrEmpty(_activePlaybackPath) && File.Exists(_activePlaybackPath) &&
@@ -2648,7 +2696,7 @@ public partial class MainWindow : Window
                     if (child is Border b) b.Background = defaultBg;
                 }
                 box.Background = activeBg;
-                try { Clipboard.SetText(lineText); } catch { }
+                ClipboardService.TrySetText(lineText);
                 ShowToast($"已複製：{lineText}");
             };
 
@@ -2663,7 +2711,7 @@ public partial class MainWindow : Window
             _lastOcrResult.Lines.Select(l => l.Text),
             SettingsService.Current.OcrRemoveLineBreaks);
         if (string.IsNullOrEmpty(text)) return;
-        try { Clipboard.SetText(text); } catch { }
+        ClipboardService.TrySetText(text);
         ShowToast($"已複製全部 {_lastOcrResult.Lines.Count} 行文字");
     }
 
@@ -2682,6 +2730,7 @@ public partial class MainWindow : Window
         }
         if (ScreenshotInkCanvas != null) ScreenshotInkCanvas.IsHitTestVisible = true;
         if (OcrToolbarBanner != null) OcrToolbarBanner.Visibility = Visibility.Collapsed;
+        if (OcrResultTextBox != null) OcrResultTextBox.Text = "";
         if (OcrTextPanel != null) OcrTextPanel.Visibility = Visibility.Collapsed;
     }
 
@@ -2956,18 +3005,219 @@ public partial class MainWindow : Window
         }
     }
 
+    public void CancelIdleMemoryTrim()
+    {
+        var cts = Interlocked.Exchange(ref _idleTrimCts, null);
+        if (cts != null)
+        {
+            try { cts.Cancel(); cts.Dispose(); } catch { }
+        }
+    }
+
+    public void ScheduleIdleMemoryTrim()
+    {
+        CancelIdleMemoryTrim();
+        var cts = new CancellationTokenSource();
+        _idleTrimCts = cts;
+        var ct = cts.Token;
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.Delay(2500, ct).ConfigureAwait(false);
+                if (ct.IsCancellationRequested) return;
+
+                OcrService.ReleaseIdleResources();
+                GCSettings.LargeObjectHeapCompactionMode = GCLargeObjectHeapCompactionMode.CompactOnce;
+                GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+                GC.WaitForPendingFinalizers();
+                GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+                TryTrimWorkingSet();
+            }
+            catch (OperationCanceledException) { }
+            catch { }
+        }, ct);
+    }
+
+    private static void TryTrimWorkingSet()
+    {
+        try
+        {
+            using var proc = Process.GetCurrentProcess();
+            SetProcessWorkingSetSizeEx(proc.Handle, new IntPtr(-1), new IntPtr(-1), 0);
+        }
+        catch { }
+    }
+
+    /// <summary>
+    /// Updates the hidden window to remember a background-saved screenshot path without pinning
+    /// the decoded bitmap in memory while minimized to the system tray.
+    /// </summary>
+    public void CancelPendingRehydrate()
+    {
+        CancelIdleMemoryTrim();
+        _needsRehydrateOnShow = false;
+    }
+
+    public void SetDeferredScreenshotPath(string path)
+    {
+        if (string.IsNullOrEmpty(path)) return;
+        _videoLoadGeneration++;
+        _isTrimMode = false;
+        CloseVideoPlayerInternal();
+        CleanupProxyFile();
+        _frameCache.Clear();
+        FramePreviewImage.Source = null;
+        FilmstripGrid.Children.Clear();
+        ExitOcrMode();
+
+        _currentVideoPath = "";
+        _originalVideoPath = "";
+        _activePlaybackPath = "";
+        _videoInfo = null;
+        _originalVideoInfo = null;
+
+        _isShowingScreenshot = true;
+        _currentScreenshot = null;
+        _currentScreenshotPath = path;
+        ScreenshotImage.Source = null;
+        _updatingUi = true;
+        ScreenshotInkCanvas.Strokes.Clear();
+        _inkUndoStack.Clear();
+        _inkRedoStack.Clear();
+        _savedInkAnchor = null;
+        UpdateInkUndoRedoButtons();
+        _updatingUi = false;
+        _hasUnsavedScreenshotEdits = false;
+        _hasUnsavedVideoEdits = false;
+        _needsRehydrateOnShow = true;
+    }
+
+    private void DehydrateForTray()
+    {
+        _videoLoadGeneration++;
+        CloseVideoPlayerInternal();
+        try { _frameLoadCts?.Cancel(); _frameLoadCts?.Dispose(); } catch { }
+        _frameLoadCts = null;
+        try { _filmstripCts?.Cancel(); _filmstripCts?.Dispose(); } catch { }
+        _filmstripCts = null;
+
+        _frameCache.Clear();
+        FramePreviewImage.Source = null;
+        FilmstripGrid.Children.Clear();
+        ExitOcrMode();
+
+        if (_isShowingScreenshot)
+        {
+            _currentScreenshot = null;
+            ScreenshotImage.Source = null;
+            _updatingUi = true;
+            ScreenshotInkCanvas.Strokes.Clear();
+            _inkUndoStack.Clear();
+            _inkRedoStack.Clear();
+            _savedInkAnchor = null;
+            UpdateInkUndoRedoButtons();
+            _updatingUi = false;
+            _hasUnsavedScreenshotEdits = false;
+
+            if (!string.IsNullOrEmpty(_currentScreenshotPath) && File.Exists(_currentScreenshotPath))
+            {
+                _needsRehydrateOnShow = true;
+            }
+            else
+            {
+                ResetScreenshotToInitialView();
+                _needsRehydrateOnShow = false;
+            }
+        }
+        else
+        {
+            string targetPath = _isTrimMode ? _originalVideoPath : _activePlaybackPath;
+            _needsRehydrateOnShow = !string.IsNullOrEmpty(targetPath) && File.Exists(targetPath);
+        }
+    }
+
+    private void ResetScreenshotToInitialView()
+    {
+        _isShowingScreenshot = false;
+        _currentScreenshotPath = "";
+        _currentScreenshot = null;
+        ScreenshotImage.Source = null;
+        ScreenshotStageGrid.Visibility = Visibility.Collapsed;
+        AnnotationToolbar.Visibility = Visibility.Collapsed;
+        InitialViewPanel.Visibility = Visibility.Visible;
+        SaveButton.Visibility = Visibility.Collapsed;
+        CopyButton.Visibility = Visibility.Collapsed;
+        MenuShowCurrentFile.IsEnabled = false;
+    }
+
+    public void RehydrateOnShow()
+    {
+        CancelIdleMemoryTrim();
+        if (!_needsRehydrateOnShow) return;
+        _needsRehydrateOnShow = false;
+
+        if (_isShowingScreenshot)
+        {
+            if (_currentScreenshot == null)
+            {
+                if (!string.IsNullOrEmpty(_currentScreenshotPath) && File.Exists(_currentScreenshotPath))
+                {
+                    try
+                    {
+                        var bi = new BitmapImage();
+                        bi.BeginInit();
+                        bi.CacheOption = BitmapCacheOption.OnLoad;
+                        bi.UriSource = new Uri(_currentScreenshotPath, UriKind.Absolute);
+                        bi.EndInit();
+                        bi.Freeze();
+                        LoadCapturedScreenshot(bi, isFreshCapture: false, existingPath: _currentScreenshotPath);
+                    }
+                    catch
+                    {
+                        ResetScreenshotToInitialView();
+                    }
+                }
+                else
+                {
+                    ResetScreenshotToInitialView();
+                }
+            }
+        }
+        else
+        {
+            string targetPath = _isTrimMode ? _originalVideoPath : _activePlaybackPath;
+            if (!string.IsNullOrEmpty(targetPath) && File.Exists(targetPath))
+            {
+                VideoInfo? preProbed = _isTrimMode
+                    ? _originalVideoInfo
+                    : (string.Equals(targetPath, _currentVideoPath, StringComparison.OrdinalIgnoreCase) ? _videoInfo : null);
+                _ = LoadVideoIntoPlayerAsync(targetPath, preProbed: preProbed, initialFrame: _currentFrame, loadFilmstrip: _isTrimMode);
+            }
+        }
+    }
+
     private async void Window_Closing(object sender, System.ComponentModel.CancelEventArgs e)
     {
         e.Cancel = true;
         if (!await ConfirmUnsavedChangesAsync()) return;
-        StopPlaybackInternal();
+        DehydrateForTray();
         Hide();
+        ScheduleIdleMemoryTrim();
     }
 
     public void DisposeResources()
     {
+        CancelIdleMemoryTrim();
+        _toastTimer.Stop();
         CloseVideoPlayerInternal();
         CleanupProxyFile();
+        ExitOcrMode();
+        FramePreviewImage.Source = null;
+        FilmstripGrid.Children.Clear();
+        ScreenshotImage.Source = null;
+        _currentScreenshot = null;
         try { _frameLoadCts?.Cancel(); _frameLoadCts?.Dispose(); } catch { }
         try { _filmstripCts?.Cancel(); _filmstripCts?.Dispose(); } catch { }
         try { _exportCts?.Cancel(); _exportCts?.Dispose(); } catch { }
