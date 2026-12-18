@@ -2,6 +2,7 @@ using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
@@ -20,7 +21,7 @@ public static class ScreenshotService
         int w = Math.Max(1, bounds.Right - bounds.Left);
         int h = Math.Max(1, bounds.Bottom - bounds.Top);
 
-        var bmp = new Bitmap(w, h, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+        var bmp = new Bitmap(w, h, System.Drawing.Imaging.PixelFormat.Format32bppPArgb);
         using (var g = Graphics.FromImage(bmp))
         {
             g.CopyFromScreen(bounds.Left, bounds.Top, 0, 0, new System.Drawing.Size(w, h), CopyPixelOperation.SourceCopy);
@@ -54,8 +55,46 @@ public static class ScreenshotService
         int w = Math.Clamp(width, 1, fullScreen.Width - x);
         int h = Math.Clamp(height, 1, fullScreen.Height - y);
 
-        using var cropped = fullScreen.Clone(new Rectangle(x, y, w, h), System.Drawing.Imaging.PixelFormat.Format32bppArgb);
-        return ToBitmapSource(cropped);
+        int dstStride = w * 4;
+        int totalBytes = dstStride * h;
+        unsafe
+        {
+            byte* nativeBuf = (byte*)NativeMemory.Alloc((nuint)totalBytes);
+            try
+            {
+                var data = fullScreen.LockBits(
+                    new Rectangle(x, y, w, h),
+                    ImageLockMode.ReadOnly,
+                    System.Drawing.Imaging.PixelFormat.Format32bppPArgb);
+                try
+                {
+                    byte* srcBase = (byte*)data.Scan0;
+                    for (int row = 0; row < h; row++)
+                    {
+                        Buffer.MemoryCopy(
+                            srcBase + (long)row * data.Stride,
+                            nativeBuf + (long)row * dstStride,
+                            dstStride,
+                            dstStride);
+                    }
+                }
+                finally
+                {
+                    fullScreen.UnlockBits(data);
+                }
+
+                var src = BitmapSource.Create(
+                    w, h, 96, 96,
+                    PixelFormats.Pbgra32, null,
+                    (IntPtr)nativeBuf, totalBytes, dstStride);
+                src.Freeze();
+                return src;
+            }
+            finally
+            {
+                NativeMemory.Free(nativeBuf);
+            }
+        }
     }
 
     public static BitmapSource CropFreeform(Bitmap fullScreen, IReadOnlyList<System.Drawing.Point> physPoints)

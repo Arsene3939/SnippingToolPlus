@@ -14,6 +14,7 @@ public static class SettingsService
         "SnippingToolPlus");
 
     private static readonly string SettingsFilePath = Path.Combine(AppDataDir, "settings.json");
+    private static readonly JsonSerializerOptions s_jsonOptions = new() { WriteIndented = true };
 
     public static string TempRecordingsDir => Path.Combine(AppDataDir, "TempRecordings");
 
@@ -56,7 +57,7 @@ public static class SettingsService
         try
         {
             Directory.CreateDirectory(AppDataDir);
-            var json = JsonSerializer.Serialize(Current, new JsonSerializerOptions { WriteIndented = true });
+            var json = JsonSerializer.Serialize(Current, s_jsonOptions);
             var tmpPath = SettingsFilePath + ".tmp";
             File.WriteAllText(tmpPath, json, Encoding.UTF8);
             File.Move(tmpPath, SettingsFilePath, overwrite: true);

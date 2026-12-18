@@ -111,6 +111,7 @@ public sealed class ScreenRecorderService : IDisposable
         await StopCurrentSegmentAsync();
 
         // Mux audio into each segment (instant stream-copy video + fast AAC audio)
+        string muxFaststart = _segments.Count == 1 ? "-movflags +faststart " : "";
         var muxedSegments = new List<(string path, bool hasAudio)>();
         foreach (var seg in _segments)
         {
@@ -119,7 +120,7 @@ public sealed class ScreenRecorderService : IDisposable
             if (seg.AudioWavPath != null && File.Exists(seg.AudioWavPath) && new FileInfo(seg.AudioWavPath).Length > 100)
             {
                 var muxArgs = $"-y -hide_banner -loglevel error -i \"{seg.VideoPath}\" -i \"{seg.AudioWavPath}\" " +
-                              $"-map 0:v -map 1:a -c:v copy -c:a aac -b:a 192k -shortest -movflags +faststart \"{seg.MuxedPath}\"";
+                              $"-map 0:v -map 1:a -c:v copy -c:a aac -b:a 192k -shortest {muxFaststart}\"{seg.MuxedPath}\"";
                 bool muxOk = await RunFfmpegQuietAsync(muxArgs);
                 if (muxOk && File.Exists(seg.MuxedPath) && new FileInfo(seg.MuxedPath).Length > 512)
                 {
@@ -145,6 +146,7 @@ public sealed class ScreenRecorderService : IDisposable
         if (muxedSegments.Count == 0) return null;
 
         var finalPath = Path.Combine(SettingsService.TempRecordingsDir, $"Recording_{_sessionId}.mp4");
+        _segments.Clear();
         if (muxedSegments.Count == 1)
         {
             File.Move(muxedSegments[0].path, finalPath, overwrite: true);
@@ -171,7 +173,7 @@ public sealed class ScreenRecorderService : IDisposable
                 var paddedPath = Path.Combine(SettingsService.TempRecordingsDir, $"seg_{_sessionId}_{i:D2}_pad.mp4");
                 var padArgs = $"-y -hide_banner -loglevel error -i \"{seg.path}\" " +
                               "-f lavfi -i anullsrc=channel_layout=stereo:sample_rate=48000 " +
-                              $"-map 0:v -map 1:a -c:v copy -c:a aac -b:a 192k -shortest -movflags +faststart \"{paddedPath}\"";
+                              $"-map 0:v -map 1:a -c:v copy -c:a aac -b:a 192k -shortest \"{paddedPath}\"";
                 bool padOk = await RunFfmpegQuietAsync(padArgs);
                 if (padOk && File.Exists(paddedPath) && new FileInfo(paddedPath).Length > 512)
                 {
@@ -204,8 +206,18 @@ public sealed class ScreenRecorderService : IDisposable
             try { if (File.Exists(finalPath)) File.Delete(finalPath); } catch { }
             int cq = _config?.QualityCq ?? 19;
             string audioArgs = anyHasAudio ? "-c:a aac -b:a 192k" : "-an";
-            concatOk = await RunFfmpegQuietAsync(
-                $"-y -hide_banner -loglevel error -f concat -safe 0 -i \"{listFile}\" -c:v libx264 -preset veryfast -crf {cq} -pix_fmt yuv420p {audioArgs} -movflags +faststart \"{finalPath}\"");
+            bool tryNvencConcat = (_config?.PreferHardware ?? true) && FfmpegLocator.HasNvenc;
+            if (tryNvencConcat)
+            {
+                concatOk = await RunFfmpegQuietAsync(
+                    $"-y -hide_banner -loglevel error -f concat -safe 0 -i \"{listFile}\" -c:v h264_nvenc -preset p4 -tune hq -rc vbr -cq {cq} -b:v 0 -pix_fmt yuv420p {audioArgs} -movflags +faststart \"{finalPath}\"");
+            }
+            if (!concatOk || !File.Exists(finalPath) || new FileInfo(finalPath).Length <= 512)
+            {
+                try { if (File.Exists(finalPath)) File.Delete(finalPath); } catch { }
+                concatOk = await RunFfmpegQuietAsync(
+                    $"-y -hide_banner -loglevel error -f concat -safe 0 -i \"{listFile}\" -c:v libx264 -preset veryfast -crf {cq} -pix_fmt yuv420p {audioArgs} -movflags +faststart \"{finalPath}\"");
+            }
         }
 
         try { File.Delete(listFile); } catch { }
@@ -253,38 +265,44 @@ public sealed class ScreenRecorderService : IDisposable
         bool canUseDda = monitor != null && monitor.AdapterIndex == 0;
         bool preferNvenc = _config.PreferHardware && FfmpegLocator.HasNvenc;
 
-        // Ordered fallback chain: ddagrab+nvenc -> gdigrab+nvenc -> ddagrab+libx264 -> gdigrab+libx264
-        var attempts = new List<(bool useDda, bool useNvenc)>();
+        // Ordered fallback chain:
+        // 1) ddagrab (GPU zero-copy D3D11) + nvenc
+        // 2) ddagrab (hwdownload) + nvenc (hybrid iGPU+dGPU fallback)
+        // 3) gdigrab + nvenc
+        // 4) ddagrab + libx264
+        // 5) gdigrab + libx264
+        var attempts = new List<(bool useDda, bool ddaZeroCopy, bool useNvenc)>();
         if (canUseDda && preferNvenc)
         {
-            attempts.Add((true, true));
-            attempts.Add((false, true));
-            attempts.Add((true, false));
-            attempts.Add((false, false));
+            attempts.Add((true, true, true));
+            attempts.Add((true, false, true));
+            attempts.Add((false, false, true));
+            attempts.Add((true, false, false));
+            attempts.Add((false, false, false));
         }
         else if (preferNvenc)
         {
-            attempts.Add((false, true));
-            attempts.Add((false, false));
+            attempts.Add((false, false, true));
+            attempts.Add((false, false, false));
         }
         else if (canUseDda)
         {
-            attempts.Add((true, false));
-            attempts.Add((false, false));
+            attempts.Add((true, false, false));
+            attempts.Add((false, false, false));
         }
         else
         {
-            attempts.Add((false, false));
+            attempts.Add((false, false, false));
         }
 
         Process? startedProc = null;
         bool anyNvencAttempted = false;
         bool anyNvencSucceeded = false;
 
-        foreach (var (useDda, useNvenc) in attempts)
+        foreach (var (useDda, ddaZeroCopy, useNvenc) in attempts)
         {
             if (useNvenc) anyNvencAttempted = true;
-            var args = BuildVideoFfmpegArgs(_config, videoPath, useDda, useDda ? monitor : null, useNvenc);
+            var args = BuildVideoFfmpegArgs(_config, videoPath, useDda, ddaZeroCopy, useDda ? monitor : null, useNvenc);
             Process proc;
             try
             {
@@ -295,7 +313,7 @@ public sealed class ScreenRecorderService : IDisposable
                 continue;
             }
 
-            await Task.Delay(250);
+            await Task.WhenAny(proc.WaitForExitAsync(), Task.Delay(250));
             if (!proc.HasExited)
             {
                 startedProc = proc;
@@ -356,7 +374,7 @@ public sealed class ScreenRecorderService : IDisposable
         }
     }
 
-    private static string BuildVideoFfmpegArgs(RecordingConfig cfg, string outPath, bool useDda, MonitorInfo? mon, bool useNvenc)
+    private static string BuildVideoFfmpegArgs(RecordingConfig cfg, string outPath, bool useDda, bool ddaZeroCopy, MonitorInfo? mon, bool useNvenc)
     {
         var sb = new StringBuilder();
         sb.Append("-y -hide_banner -loglevel warning ");
@@ -368,7 +386,15 @@ public sealed class ScreenRecorderService : IDisposable
         {
             int relX = cfg.X - mon.Left;
             int relY = cfg.Y - mon.Top;
-            sb.Append($"-filter_complex \"ddagrab=output_idx={mon.DxgiOutputIndex}:framerate={cfg.Fps}:offset_x={relX}:offset_y={relY}:video_size={cfg.Width}x{cfg.Height}:draw_mouse={drawMouse},hwdownload,format=bgra,format=yuv420p[v]\" -map \"[v]\" ");
+            if (ddaZeroCopy && useNvenc)
+            {
+                // Zero-copy D3D11 GPU surface directly into h264_nvenc (no CPU hwdownload or swscale)
+                sb.Append($"-init_hw_device d3d11va -filter_complex \"ddagrab=output_idx={mon.DxgiOutputIndex}:framerate={cfg.Fps}:offset_x={relX}:offset_y={relY}:video_size={cfg.Width}x{cfg.Height}:draw_mouse={drawMouse}:output_fmt=bgra[v]\" -map \"[v]\" ");
+            }
+            else
+            {
+                sb.Append($"-filter_complex \"ddagrab=output_idx={mon.DxgiOutputIndex}:framerate={cfg.Fps}:offset_x={relX}:offset_y={relY}:video_size={cfg.Width}x{cfg.Height}:draw_mouse={drawMouse},hwdownload,format=bgra,format=yuv420p[v]\" -map \"[v]\" ");
+            }
         }
         else
         {
@@ -380,7 +406,7 @@ public sealed class ScreenRecorderService : IDisposable
         else
             sb.Append($"-c:v libx264 -preset veryfast -crf {cfg.QualityCq} -g {gop} -r {cfg.Fps} ");
 
-        sb.Append($"-movflags +faststart \"{outPath}\"");
+        sb.Append($"\"{outPath}\"");
         return sb.ToString();
     }
 
@@ -441,6 +467,18 @@ public sealed class ScreenRecorderService : IDisposable
 
     public void Dispose()
     {
-        try { Task.Run(() => StopCurrentSegmentAsync()).Wait(2000); } catch { }
+        var pendingProc = _ffmpeg;
+        try
+        {
+            if (!Task.Run(() => StopCurrentSegmentAsync()).Wait(2000))
+            {
+                try { if (pendingProc != null && !pendingProc.HasExited) pendingProc.Kill(entireProcessTree: true); } catch { }
+            }
+        }
+        catch
+        {
+            try { if (pendingProc != null && !pendingProc.HasExited) pendingProc.Kill(entireProcessTree: true); } catch { }
+        }
+        _segments.Clear();
     }
 }

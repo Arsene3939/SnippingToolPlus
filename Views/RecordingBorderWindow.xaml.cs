@@ -7,8 +7,18 @@ namespace SnippingToolPlus.Views;
 
 public partial class RecordingBorderWindow : Window
 {
+    private static readonly SolidColorBrush s_pausedBorderBrush = CreateFrozenBrush(0xFF, 0xB9, 0x00);
+    private static readonly SolidColorBrush s_activeBorderBrush = CreateFrozenBrush(0xFF, 0x4D, 0x4D);
+
     private readonly int _physX, _physY, _physW, _physH;
     private const int BorderPad = 3;
+
+    private static SolidColorBrush CreateFrozenBrush(byte r, byte g, byte b)
+    {
+        var brush = new SolidColorBrush(Color.FromRgb(r, g, b));
+        brush.Freeze();
+        return brush;
+    }
 
     public RecordingBorderWindow(int physX, int physY, int physW, int physH)
     {
@@ -37,8 +47,6 @@ public partial class RecordingBorderWindow : Window
 
     public void SetPausedVisual(bool paused)
     {
-        BorderRect.Stroke = paused
-            ? new SolidColorBrush(Color.FromRgb(0xFF, 0xB9, 0x00))
-            : new SolidColorBrush(Color.FromRgb(0xFF, 0x4D, 0x4D));
+        BorderRect.Stroke = paused ? s_pausedBorderBrush : s_activeBorderBrush;
     }
 }
