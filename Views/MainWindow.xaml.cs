@@ -44,6 +44,9 @@ public partial class MainWindow : Window
     private BitmapSource? _currentScreenshot;
     private string _currentScreenshotPath = "";
     private bool _isShowingScreenshot;
+    private bool _isEditingExtractedFrame;
+    private int _extractedFrameIndex = -1;
+    private CancellationTokenSource? _captureFrameCts;
     private bool _needsRehydrateOnShow;
     private long _videoLoadGeneration;
     private CancellationTokenSource? _idleTrimCts;
@@ -234,7 +237,12 @@ public partial class MainWindow : Window
         _originalVideoInfo = null;
         ResetVideoPreviewZoom();
 
+        CancelCaptureFrame();
         ExitOcrMode();
+        _isEditingExtractedFrame = false;
+        _extractedFrameIndex = -1;
+        ExtractedFrameLeftPanel.Visibility = Visibility.Collapsed;
+        PlaybackLeftToolsPanel.Visibility = Visibility.Visible;
         _isShowingScreenshot = true;
         _currentScreenshot = bmp;
         _currentScreenshotPath = existingPath ?? "";
@@ -322,9 +330,14 @@ public partial class MainWindow : Window
         _needsRehydrateOnShow = false;
 
         // Close Settings & Screenshot view if open and release screenshot memory
+        CancelCaptureFrame();
         SettingsFullPage.Visibility = Visibility.Collapsed;
         MainContentPage.Visibility = Visibility.Visible;
         ExitOcrMode();
+        _isEditingExtractedFrame = false;
+        _extractedFrameIndex = -1;
+        ExtractedFrameLeftPanel.Visibility = Visibility.Collapsed;
+        PlaybackLeftToolsPanel.Visibility = Visibility.Visible;
         _isShowingScreenshot = false;
         _currentScreenshot = null;
         _currentScreenshotPath = "";
@@ -449,6 +462,7 @@ public partial class MainWindow : Window
 
     private async Task LoadVideoIntoPlayerAsync(string path, VideoInfo? preProbed = null, int initialFrame = 0, bool loadFilmstrip = false)
     {
+        CancelCaptureFrame();
         long myGen = ++_videoLoadGeneration;
         CloseVideoPlayerInternal();
 
@@ -622,6 +636,7 @@ public partial class MainWindow : Window
     private void StartPlaybackInternal()
     {
         if (_videoInfo == null) return;
+        CancelCaptureFrame();
         CancelNativeFrameUpgrade();
         if (_isBuildingProxy)
         {
@@ -705,33 +720,26 @@ public partial class MainWindow : Window
         if (TrimExportFrameBtn != null) TrimExportFrameBtn.IsEnabled = canExport;
     }
 
+    private void CancelCaptureFrame()
+    {
+        var cts = Interlocked.Exchange(ref _captureFrameCts, null);
+        if (cts != null)
+        {
+            // Cancel only; disposal is owned by ExportCurrentFrameBtn_Click's finally block to avoid token registration races.
+            try { cts.Cancel(); } catch { }
+        }
+    }
+
     private async void ExportCurrentFrameBtn_Click(object sender, RoutedEventArgs e)
     {
         if (_isPlaying || _isExportingFrame || _isShowingScreenshot || _videoInfo == null ||
             string.IsNullOrEmpty(_currentVideoPath) || !File.Exists(_currentVideoPath))
             return;
 
+        long loadGen = _videoLoadGeneration;
+        bool startedInTrimMode = _isTrimMode;
         string videoPath = _currentVideoPath;
         int frameIndex = Math.Clamp(_lastDisplayedFrame, 0, Math.Max(0, _videoInfo.TotalFrames - 1));
-        double targetSec = _videoInfo.FrameToTime(frameIndex);
-        string baseName = Path.GetFileNameWithoutExtension(videoPath);
-        if (string.IsNullOrWhiteSpace(baseName)) baseName = "螢幕錄製";
-
-        var dlg = new SaveFileDialog
-        {
-            Title = "匯出目前影格",
-            Filter = "PNG 圖片 (*.png)|*.png|JPEG 圖片 (*.jpg;*.jpeg)|*.jpg;*.jpeg",
-            FileName = $"{baseName}_F{frameIndex}.png",
-            InitialDirectory = Directory.Exists(SettingsService.Current.LastSaveAsFolder)
-                ? SettingsService.Current.LastSaveAsFolder
-                : SettingsService.Current.AutoSaveScreenshotsFolder
-        };
-        if (dlg.ShowDialog(this) != true) return;
-
-        // Re-check in case playback or loaded media changed while dialog was open
-        if (_isPlaying || _isShowingScreenshot || _videoInfo == null ||
-            !string.Equals(_currentVideoPath, videoPath, StringComparison.OrdinalIgnoreCase))
-            return;
 
         // Snapshot frame-matched fallback BEFORE awaiting FFmpeg so later scrubbing/switching cannot corrupt it
         BitmapSource? fallbackBmp = null;
@@ -750,43 +758,154 @@ public partial class MainWindow : Window
             fallbackBmp = visibleBmp;
         }
 
+        CancelCaptureFrame();
+        var cts = new CancellationTokenSource();
+        _captureFrameCts = cts;
+        var ct = cts.Token;
+
         _isExportingFrame = true;
         UpdateExportFrameButtonsState();
         try
         {
-            bool ok = await FrameCacheService.ExtractFullResFrameAsync(videoPath, targetSec, dlg.FileName);
-            if (!ok && fallbackBmp != null)
+            BitmapSource? frameBmp = await _frameCache.GetNativeFrameAsync(frameIndex, ct);
+            if (frameBmp == null && !ct.IsCancellationRequested)
             {
-                var ext = Path.GetExtension(dlg.FileName).ToLowerInvariant();
-                BitmapEncoder encoder = ext is ".jpg" or ".jpeg"
-                    ? new JpegBitmapEncoder { QualityLevel = 95 }
-                    : new PngBitmapEncoder();
-                encoder.Frames.Add(BitmapFrame.Create(fallbackBmp));
-                using var fs = File.Create(dlg.FileName);
-                encoder.Save(fs);
-                ok = true;
+                frameBmp = fallbackBmp;
             }
 
-            if (ok)
+            if (ct.IsCancellationRequested || _videoLoadGeneration != loadGen ||
+                _isTrimMode != startedInTrimMode || _isPlaying || _isShowingScreenshot || _videoInfo == null ||
+                !string.Equals(_currentVideoPath, videoPath, StringComparison.OrdinalIgnoreCase))
             {
-                SettingsService.Current.LastSaveAsFolder = Path.GetDirectoryName(dlg.FileName) ?? SettingsService.Current.LastSaveAsFolder;
-                SettingsService.Save();
-                ShowToast($"已匯出影格 F{frameIndex} → {Path.GetFileName(dlg.FileName)}");
+                return;
+            }
+
+            if (frameBmp != null)
+            {
+                EnterExtractedFrameEditMode(frameBmp, frameIndex);
             }
             else
             {
-                MessageBox.Show("無法匯出目前影格，請確認影片檔案仍存在。", "匯出影格失敗", MessageBoxButton.OK, MessageBoxImage.Warning);
+                MessageBox.Show("無法擷取目前影格，請確認影片檔案仍存在。", "擷取影格失敗", MessageBoxButton.OK, MessageBoxImage.Warning);
             }
         }
+        catch (OperationCanceledException) { }
         catch (Exception ex)
         {
-            MessageBox.Show($"匯出影格失敗：{ex.Message}", "匯出影格失敗", MessageBoxButton.OK, MessageBoxImage.Warning);
+            if (!ct.IsCancellationRequested)
+            {
+                MessageBox.Show($"擷取影格失敗：{ex.Message}", "擷取影格失敗", MessageBoxButton.OK, MessageBoxImage.Warning);
+            }
         }
         finally
         {
+            if (ReferenceEquals(_captureFrameCts, cts))
+            {
+                _captureFrameCts = null;
+            }
+            try { cts.Dispose(); } catch { }
             _isExportingFrame = false;
             UpdateExportFrameButtonsState();
         }
+    }
+
+    private void EnterExtractedFrameEditMode(BitmapSource frameBmp, int frameIndex)
+    {
+        StopPlaybackInternal();
+        ExitOcrMode();
+
+        _isEditingExtractedFrame = true;
+        _extractedFrameIndex = frameIndex;
+        _isShowingScreenshot = true;
+        _currentScreenshot = frameBmp;
+        _currentScreenshotPath = "";
+
+        ScreenshotImage.Source = frameBmp;
+        _updatingUi = true;
+        ScreenshotInkCanvas.Strokes.Clear();
+        _inkUndoStack.Clear();
+        _inkRedoStack.Clear();
+        _savedInkAnchor = null;
+        UpdateInkUndoRedoButtons();
+        _updatingUi = false;
+        _hasUnsavedScreenshotEdits = false;
+
+        ScreenshotInfoHudText.Text = $"{frameBmp.PixelWidth}×{frameBmp.PixelHeight} · 影格 F{frameIndex}";
+        ExtractedFrameBarLabel.Text = $"影格 F{frameIndex}";
+
+        InitialViewPanel.Visibility = Visibility.Collapsed;
+        VideoStageGrid.Visibility = Visibility.Collapsed;
+        ScreenshotStageGrid.Visibility = Visibility.Visible;
+
+        PlaybackCommandBar.Visibility = Visibility.Visible;
+        TrimCommandBar.Visibility = Visibility.Collapsed;
+        PlaybackLeftToolsPanel.Visibility = Visibility.Collapsed;
+        ExtractedFrameLeftPanel.Visibility = Visibility.Visible;
+        AnnotationToolbar.Visibility = Visibility.Visible;
+        SaveButton.Visibility = Visibility.Visible;
+        CopyButton.Visibility = Visibility.Visible;
+        MenuShowCurrentFile.IsEnabled = false;
+        UpdateExportFrameButtonsState();
+
+        ShowToast($"已擷取影格 F{frameIndex}，可進行標註、OCR、複製或另存");
+    }
+
+    private async void BackToVideoBtn_Click(object sender, RoutedEventArgs e)
+    {
+        await ExitExtractedFrameEditModeAsync();
+    }
+
+    private async Task<bool> ExitExtractedFrameEditModeAsync()
+    {
+        if (!_isEditingExtractedFrame) return true;
+        if (!await ConfirmUnsavedChangesAsync(onlyCheckExtractedFrame: true)) return false;
+        ExitExtractedFrameEditModeInternal();
+        return true;
+    }
+
+    private void ExitExtractedFrameEditModeInternal()
+    {
+        if (!_isEditingExtractedFrame) return;
+
+        ExitOcrMode();
+        _isEditingExtractedFrame = false;
+        _extractedFrameIndex = -1;
+        _isShowingScreenshot = false;
+        _currentScreenshot = null;
+        _currentScreenshotPath = "";
+        ScreenshotImage.Source = null;
+
+        _updatingUi = true;
+        ScreenshotInkCanvas.Strokes.Clear();
+        _inkUndoStack.Clear();
+        _inkRedoStack.Clear();
+        _savedInkAnchor = null;
+        UpdateInkUndoRedoButtons();
+        _updatingUi = false;
+        _hasUnsavedScreenshotEdits = false;
+
+        ScreenshotStageGrid.Visibility = Visibility.Collapsed;
+        AnnotationToolbar.Visibility = Visibility.Collapsed;
+        ExtractedFrameLeftPanel.Visibility = Visibility.Collapsed;
+        PlaybackLeftToolsPanel.Visibility = Visibility.Visible;
+
+        if (_videoInfo != null)
+        {
+            VideoStageGrid.Visibility = Visibility.Visible;
+            PlaybackCommandBar.Visibility = _isTrimMode ? Visibility.Collapsed : Visibility.Visible;
+            TrimCommandBar.Visibility = _isTrimMode ? Visibility.Visible : Visibility.Collapsed;
+            TrimBtnDivider.Visibility = Visibility.Visible;
+            TrimButton.Visibility = Visibility.Visible;
+            ExportFrameButton.Visibility = Visibility.Visible;
+            SaveButton.Visibility = Visibility.Visible;
+            CopyButton.Visibility = Visibility.Visible;
+            MenuShowCurrentFile.IsEnabled = !string.IsNullOrEmpty(_currentVideoPath) && File.Exists(_currentVideoPath);
+        }
+        else
+        {
+            ResetScreenshotToInitialView();
+        }
+        UpdateExportFrameButtonsState();
     }
 
     private async Task PauseAtCurrentPositionAsync()
@@ -963,6 +1082,7 @@ public partial class MainWindow : Window
     {
         if (string.IsNullOrEmpty(_originalVideoPath) || !File.Exists(_originalVideoPath)) return;
 
+        CancelCaptureFrame();
         StopPlaybackInternal();
         _isTrimMode = true;
 
@@ -995,20 +1115,98 @@ public partial class MainWindow : Window
 
     public bool HasActiveUnsavedChanges(bool includePendingTrim = true)
     {
-        if (_isShowingScreenshot)
-            return _hasUnsavedScreenshotEdits && SettingsService.Current.ConfirmUnsavedScreenshotChanges;
-        if (_videoInfo != null)
-            return (_hasUnsavedVideoEdits || (includePendingTrim && HasPendingTrimChanges)) &&
-                   SettingsService.Current.ConfirmUnsavedRecordingChanges;
-        return false;
+        bool hasScreenshot = _isShowingScreenshot &&
+                             _hasUnsavedScreenshotEdits &&
+                             SettingsService.Current.ConfirmUnsavedScreenshotChanges;
+        bool hasVideo = _videoInfo != null &&
+                        (_hasUnsavedVideoEdits || (includePendingTrim && HasPendingTrimChanges)) &&
+                        SettingsService.Current.ConfirmUnsavedRecordingChanges;
+        return hasScreenshot || hasVideo;
     }
 
     /// <summary>
     /// Exact native Windows 11 Snipping Tool "是否要儲存您的作業？" ContentDialog flow.
     /// Returns true if caller may proceed (saved or user chose 不要儲存), false if user clicked 取消.
     /// </summary>
-    public async Task<bool> ConfirmUnsavedChangesAsync(bool onlyCheckPendingTrim = false)
+    public async Task<bool> ConfirmUnsavedChangesAsync(bool onlyCheckPendingTrim = false, bool onlyCheckExtractedFrame = false)
     {
+        if (onlyCheckExtractedFrame)
+        {
+            bool needsFramePrompt = _isEditingExtractedFrame &&
+                                    _hasUnsavedScreenshotEdits &&
+                                    SettingsService.Current.ConfirmUnsavedScreenshotChanges;
+            if (!needsFramePrompt) return true;
+            if (_unsavedDialogTcs != null) return false;
+
+            string frameChoice = await ShowUnsavedDialogChoiceAsync();
+            if (frameChoice == "Cancel") return false;
+            if (frameChoice == "DontSave")
+            {
+                _hasUnsavedScreenshotEdits = false;
+                return true;
+            }
+            return SaveCurrentMediaInteractive();
+        }
+
+        // When leaving the entire session while editing an extracted frame, confirm unsaved frame edits first,
+        // then confirm underlying video changes WITHOUT tearing down the extracted-frame session until confirmed.
+        if (!onlyCheckPendingTrim && _isEditingExtractedFrame)
+        {
+            bool deferredDiscardFrameEdits = false;
+            if (_hasUnsavedScreenshotEdits && SettingsService.Current.ConfirmUnsavedScreenshotChanges)
+            {
+                if (_unsavedDialogTcs != null) return false;
+                string frameChoice = await ShowUnsavedDialogChoiceAsync();
+                if (frameChoice == "Cancel") return false;
+                if (frameChoice == "Save")
+                {
+                    if (!SaveCurrentMediaInteractive()) return false;
+                }
+                else if (frameChoice == "DontSave")
+                {
+                    deferredDiscardFrameEdits = true;
+                }
+            }
+
+            bool hasVideoUnsaved = _videoInfo != null &&
+                                   (_hasUnsavedVideoEdits || HasPendingTrimChanges) &&
+                                   SettingsService.Current.ConfirmUnsavedRecordingChanges;
+            if (!hasVideoUnsaved)
+            {
+                if (deferredDiscardFrameEdits) _hasUnsavedScreenshotEdits = false;
+                return true;
+            }
+
+            if (_unsavedDialogTcs != null) return false;
+            string videoChoice = await ShowUnsavedDialogChoiceAsync();
+            if (videoChoice == "Cancel") return false;
+            if (videoChoice == "DontSave")
+            {
+                _hasUnsavedVideoEdits = false;
+                _hasUnsavedScreenshotEdits = false;
+                return true;
+            }
+
+            // videoChoice == "Save": save the underlying video (trim export if pending, otherwise current video file)
+            if (_isTrimMode && HasPendingTrimChanges)
+            {
+                bool exported = await ExportSaveAsInteractiveAsync();
+                if (!exported) return false;
+                _lastAppliedStartFrame = _trimStartFrame;
+                _lastAppliedEndFrame = _trimEndFrame;
+                _lastAppliedSpeed = _exportSpeed;
+                _lastAppliedMaxSizeMb = _maxSizeMb;
+                _hasUnsavedVideoEdits = false;
+            }
+            else
+            {
+                if (!SaveCurrentVideoInteractive()) return false;
+            }
+
+            if (deferredDiscardFrameEdits) _hasUnsavedScreenshotEdits = false;
+            return true;
+        }
+
         bool needsPrompt = onlyCheckPendingTrim
             ? (HasPendingTrimChanges && SettingsService.Current.ConfirmUnsavedRecordingChanges)
             : HasActiveUnsavedChanges(includePendingTrim: true);
@@ -1016,17 +1214,7 @@ public partial class MainWindow : Window
         if (!needsPrompt) return true;
         if (_unsavedDialogTcs != null) return false;
 
-        StopPlaybackInternal();
-        if (!IsVisible) Show();
-        Activate();
-
-        _unsavedDialogTcs = new TaskCompletionSource<string>();
-        UnsavedDialogOverlay.Visibility = Visibility.Visible;
-        UnsavedSaveBtn.Focus();
-
-        string choice = await _unsavedDialogTcs.Task;
-        UnsavedDialogOverlay.Visibility = Visibility.Collapsed;
-        _unsavedDialogTcs = null;
+        string choice = await ShowUnsavedDialogChoiceAsync();
 
         if (choice == "Cancel") return false;
 
@@ -1041,7 +1229,7 @@ public partial class MainWindow : Window
         }
 
         // choice == "Save"
-        if (onlyCheckPendingTrim || (_isTrimMode && HasPendingTrimChanges))
+        if (onlyCheckPendingTrim || (!_isShowingScreenshot && _isTrimMode && HasPendingTrimChanges))
         {
             bool exported = await ExportSaveAsInteractiveAsync();
             if (!exported) return false;
@@ -1054,6 +1242,22 @@ public partial class MainWindow : Window
         }
 
         return SaveCurrentMediaInteractive();
+    }
+
+    private async Task<string> ShowUnsavedDialogChoiceAsync()
+    {
+        StopPlaybackInternal();
+        if (!IsVisible) Show();
+        Activate();
+
+        _unsavedDialogTcs = new TaskCompletionSource<string>();
+        UnsavedDialogOverlay.Visibility = Visibility.Visible;
+        UnsavedSaveBtn.Focus();
+
+        string choice = await _unsavedDialogTcs.Task;
+        UnsavedDialogOverlay.Visibility = Visibility.Collapsed;
+        _unsavedDialogTcs = null;
+        return choice;
     }
 
     private void UnsavedDialogBtn_Click(object sender, RoutedEventArgs e)
@@ -1072,6 +1276,7 @@ public partial class MainWindow : Window
 
     private async Task ExitTrimModeToActivePlaybackAsync()
     {
+        CancelCaptureFrame();
         StopPlaybackInternal();
         SetTrimMode(false);
         FilmstripGrid.Children.Clear();
@@ -2422,7 +2627,7 @@ public partial class MainWindow : Window
 
     private async void SaveAsBtn_Click(object sender, RoutedEventArgs e)
     {
-        if (_isTrimMode && _videoInfo != null)
+        if (!_isShowingScreenshot && _isTrimMode && _videoInfo != null)
         {
             await ExportSaveAsInteractiveAsync();
             return;
@@ -2434,11 +2639,29 @@ public partial class MainWindow : Window
     {
         if (_isShowingScreenshot && _currentScreenshot != null)
         {
+            string defaultFileName;
+            string dialogTitle;
+            string filter;
+            if (_isEditingExtractedFrame)
+            {
+                string baseName = Path.GetFileNameWithoutExtension(_currentVideoPath);
+                if (string.IsNullOrWhiteSpace(baseName)) baseName = "螢幕錄製";
+                defaultFileName = $"{baseName}_F{Math.Max(0, _extractedFrameIndex)}.png";
+                dialogTitle = "另存擷取影格";
+                filter = "PNG 圖片 (*.png)|*.png|JPEG 圖片 (*.jpg;*.jpeg)|*.jpg;*.jpeg";
+            }
+            else
+            {
+                defaultFileName = $"螢幕擷取畫面_{DateTime.Now:yyyyMMdd_HHmmss}.png";
+                dialogTitle = "另存截圖";
+                filter = "PNG 圖片 (*.png)|*.png";
+            }
+
             var imgDlg = new SaveFileDialog
             {
-                Title = "另存截圖",
-                Filter = "PNG 圖片 (*.png)|*.png",
-                FileName = $"螢幕擷取畫面_{DateTime.Now:yyyyMMdd_HHmmss}.png",
+                Title = dialogTitle,
+                Filter = filter,
+                FileName = defaultFileName,
                 InitialDirectory = Directory.Exists(SettingsService.Current.LastSaveAsFolder)
                     ? SettingsService.Current.LastSaveAsFolder
                     : SettingsService.Current.AutoSaveScreenshotsFolder
@@ -2448,7 +2671,18 @@ public partial class MainWindow : Window
                 try
                 {
                     var finalBmp = RenderAnnotatedScreenshot();
-                    ScreenshotService.SavePng(finalBmp, imgDlg.FileName);
+                    var ext = Path.GetExtension(imgDlg.FileName).ToLowerInvariant();
+                    if (ext is ".jpg" or ".jpeg")
+                    {
+                        var jpeg = new JpegBitmapEncoder { QualityLevel = 95 };
+                        jpeg.Frames.Add(BitmapFrame.Create(finalBmp));
+                        using var fs = File.Create(imgDlg.FileName);
+                        jpeg.Save(fs);
+                    }
+                    else
+                    {
+                        ScreenshotService.SavePng(finalBmp, imgDlg.FileName);
+                    }
                     _currentScreenshotPath = imgDlg.FileName;
                     _savedInkAnchor = _inkUndoStack.Count > 0 ? _inkUndoStack.Peek() : null;
                     _hasUnsavedScreenshotEdits = false;
@@ -2467,6 +2701,11 @@ public partial class MainWindow : Window
             return false;
         }
 
+        return SaveCurrentVideoInteractive();
+    }
+
+    private bool SaveCurrentVideoInteractive()
+    {
         if (string.IsNullOrEmpty(_currentVideoPath) || !File.Exists(_currentVideoPath)) return false;
         var dlg = new SaveFileDialog
         {
@@ -2925,7 +3164,7 @@ public partial class MainWindow : Window
         if (ctrl && e.Key == Key.S) { e.Handled = true; SaveAsBtn_Click(this, new RoutedEventArgs()); return; }
         if (ctrl && (e.Key == Key.D0 || e.Key == Key.NumPad0))
         {
-            if (_isTrimMode && _timelineZoom > 1.001)
+            if (!_isShowingScreenshot && _isTrimMode && _timelineZoom > 1.001)
             {
                 e.Handled = true;
                 ResetTimelineZoom();
@@ -2958,6 +3197,21 @@ public partial class MainWindow : Window
         if (ctrl && e.Key == Key.Z && _isShowingScreenshot) { e.Handled = true; UndoInkBtn_Click(this, new RoutedEventArgs()); return; }
         if (ctrl && e.Key == Key.Y && _isShowingScreenshot) { e.Handled = true; RedoInkBtn_Click(this, new RoutedEventArgs()); return; }
 
+        if (_isShowingScreenshot && e.Key == Key.Escape &&
+            (TextOcrToggleBtn.IsChecked == true || OcrToolbarBanner.Visibility == Visibility.Visible))
+        {
+            e.Handled = true;
+            ExitOcrMode();
+            return;
+        }
+
+        if (_isEditingExtractedFrame && e.Key == Key.Escape)
+        {
+            e.Handled = true;
+            await ExitExtractedFrameEditModeAsync();
+            return;
+        }
+
         if (_isTrimMode && e.Key == Key.Escape)
         {
             e.Handled = true;
@@ -2965,7 +3219,7 @@ public partial class MainWindow : Window
             return;
         }
 
-        if (_videoInfo == null) return;
+        if (_isShowingScreenshot || _videoInfo == null) return;
 
         switch (e.Key)
         {
@@ -3063,8 +3317,13 @@ public partial class MainWindow : Window
     public void SetDeferredScreenshotPath(string path)
     {
         if (string.IsNullOrEmpty(path)) return;
+        CancelCaptureFrame();
         _videoLoadGeneration++;
         _isTrimMode = false;
+        _isEditingExtractedFrame = false;
+        _extractedFrameIndex = -1;
+        ExtractedFrameLeftPanel.Visibility = Visibility.Collapsed;
+        PlaybackLeftToolsPanel.Visibility = Visibility.Visible;
         CloseVideoPlayerInternal();
         CleanupProxyFile();
         _frameCache.Clear();
@@ -3096,6 +3355,7 @@ public partial class MainWindow : Window
 
     private void DehydrateForTray()
     {
+        CancelCaptureFrame();
         _videoLoadGeneration++;
         CloseVideoPlayerInternal();
         try { _frameLoadCts?.Cancel(); _frameLoadCts?.Dispose(); } catch { }
@@ -3107,6 +3367,12 @@ public partial class MainWindow : Window
         FramePreviewImage.Source = null;
         FilmstripGrid.Children.Clear();
         ExitOcrMode();
+
+        if (_isEditingExtractedFrame)
+        {
+            // Discard temporary extracted frame buffer and keep the underlying video session for rehydration.
+            ExitExtractedFrameEditModeInternal();
+        }
 
         if (_isShowingScreenshot)
         {
@@ -3140,12 +3406,19 @@ public partial class MainWindow : Window
 
     private void ResetScreenshotToInitialView()
     {
+        _isEditingExtractedFrame = false;
+        _extractedFrameIndex = -1;
         _isShowingScreenshot = false;
         _currentScreenshotPath = "";
         _currentScreenshot = null;
         ScreenshotImage.Source = null;
         ScreenshotStageGrid.Visibility = Visibility.Collapsed;
         AnnotationToolbar.Visibility = Visibility.Collapsed;
+        ExtractedFrameLeftPanel.Visibility = Visibility.Collapsed;
+        PlaybackLeftToolsPanel.Visibility = Visibility.Visible;
+        TrimBtnDivider.Visibility = Visibility.Collapsed;
+        TrimButton.Visibility = Visibility.Collapsed;
+        ExportFrameButton.Visibility = Visibility.Collapsed;
         InitialViewPanel.Visibility = Visibility.Visible;
         SaveButton.Visibility = Visibility.Collapsed;
         CopyButton.Visibility = Visibility.Collapsed;
@@ -3210,6 +3483,7 @@ public partial class MainWindow : Window
     public void DisposeResources()
     {
         CancelIdleMemoryTrim();
+        CancelCaptureFrame();
         _toastTimer.Stop();
         CloseVideoPlayerInternal();
         CleanupProxyFile();
