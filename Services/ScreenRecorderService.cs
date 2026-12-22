@@ -58,9 +58,18 @@ public sealed class ScreenRecorderService : IDisposable
     {
         FfmpegLocator.Initialize();
 
-        int w = Math.Max(16, config.Width & ~1);
-        int h = Math.Max(16, config.Height & ~1);
-        _config = config with { Width = w, Height = h };
+        // Clamp recording region strictly inside virtual desktop bounds so maximized/borderless game windows
+        // with negative or overhanging DWM frame coordinates never trigger gdigrab/ddagrab out-of-bounds failures.
+        var virt = MonitorService.GetVirtualScreenPhysicalBounds();
+        int clampedLeft = Math.Clamp(config.X, virt.Left, Math.Max(virt.Left, virt.Right - 16));
+        int clampedTop = Math.Clamp(config.Y, virt.Top, Math.Max(virt.Top, virt.Bottom - 16));
+        int clampedRight = Math.Clamp(config.X + config.Width, Math.Min(clampedLeft + 16, virt.Right), virt.Right);
+        int clampedBottom = Math.Clamp(config.Y + config.Height, Math.Min(clampedTop + 16, virt.Bottom), virt.Bottom);
+        int w = Math.Max(16, (clampedRight - clampedLeft) & ~1);
+        int h = Math.Max(16, (clampedBottom - clampedTop) & ~1);
+        if (clampedLeft + w > virt.Right) w = Math.Max(16, (virt.Right - clampedLeft) & ~1);
+        if (clampedTop + h > virt.Bottom) h = Math.Max(16, (virt.Bottom - clampedTop) & ~1);
+        _config = config with { X = clampedLeft, Y = clampedTop, Width = w, Height = h };
 
         _segments.Clear();
         _systemAudioMuted = false;
@@ -298,18 +307,22 @@ public sealed class ScreenRecorderService : IDisposable
         Process? startedProc = null;
         bool anyNvencAttempted = false;
         bool anyNvencSucceeded = false;
+        string lastError = "";
 
         foreach (var (useDda, ddaZeroCopy, useNvenc) in attempts)
         {
             if (useNvenc) anyNvencAttempted = true;
             var args = BuildVideoFfmpegArgs(_config, videoPath, useDda, ddaZeroCopy, useDda ? monitor : null, useNvenc);
             Process proc;
+            StringBuilder errBuf;
+            object errLock;
             try
             {
-                proc = LaunchFfmpeg(args);
+                (proc, errBuf, errLock) = LaunchFfmpeg(args);
             }
-            catch
+            catch (Exception ex)
             {
+                lastError = ex.Message;
                 continue;
             }
 
@@ -321,6 +334,13 @@ public sealed class ScreenRecorderService : IDisposable
                 break;
             }
 
+            try { proc.WaitForExit(); } catch { }
+            lock (errLock)
+            {
+                var errText = errBuf.ToString().Trim();
+                if (!string.IsNullOrEmpty(errText))
+                    lastError = errText;
+            }
             try { proc.Dispose(); } catch { }
             try { if (File.Exists(videoPath)) File.Delete(videoPath); } catch { }
         }
@@ -333,7 +353,8 @@ public sealed class ScreenRecorderService : IDisposable
         if (startedProc == null)
         {
             _segments.RemoveAt(_segments.Count - 1);
-            throw new InvalidOperationException("無法啟動 FFmpeg 螢幕錄製，請確認 FFmpeg 安裝正常且有足夠的系統權限。");
+            string detail = string.IsNullOrWhiteSpace(lastError) ? "" : $"\n\nFFmpeg 錯誤訊息：{lastError}";
+            throw new InvalidOperationException($"無法啟動 FFmpeg 螢幕錄製，請確認 FFmpeg 安裝正常且有足夠的系統權限。{detail}");
         }
 
         _ffmpeg = startedProc;
@@ -345,7 +366,7 @@ public sealed class ScreenRecorderService : IDisposable
         }
     }
 
-    private static Process LaunchFfmpeg(string args)
+    private static (Process Proc, StringBuilder ErrBuf, object ErrLock) LaunchFfmpeg(string args)
     {
         var p = new Process
         {
@@ -360,12 +381,22 @@ public sealed class ScreenRecorderService : IDisposable
                 RedirectStandardOutput = false,
             }
         };
-        p.ErrorDataReceived += (_, _) => { };
+        var errBuf = new StringBuilder();
+        var errLock = new object();
+        p.ErrorDataReceived += (_, e) =>
+        {
+            if (string.IsNullOrEmpty(e.Data)) return;
+            lock (errLock)
+            {
+                if (errBuf.Length < 1024)
+                    errBuf.AppendLine(e.Data);
+            }
+        };
         try
         {
             p.Start();
             p.BeginErrorReadLine();
-            return p;
+            return (p, errBuf, errLock);
         }
         catch
         {

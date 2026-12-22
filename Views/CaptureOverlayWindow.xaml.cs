@@ -813,11 +813,11 @@ public partial class CaptureOverlayWindow : Window
             var hit = FindWindowAtDip(pos);
             if (hit != null)
             {
-                _selectionDip = new Rect(
+                _selectionDip = ClampRect(new Rect(
                     (hit.Left - _virtPhys.Left) / _dpiX,
                     (hit.Top - _virtPhys.Top) / _dpiY,
                     hit.Width / _dpiX,
-                    hit.Height / _dpiY);
+                    hit.Height / _dpiY));
                 WindowHoverBorder.Visibility = Visibility.Collapsed;
                 if (!_isRecordingMode)
                 {
@@ -939,10 +939,15 @@ public partial class CaptureOverlayWindow : Window
             var hit = FindWindowAtDip(pos);
             if (hit != null)
             {
+                var clampedHover = ClampRect(new Rect(
+                    (hit.Left - _virtPhys.Left) / _dpiX,
+                    (hit.Top - _virtPhys.Top) / _dpiY,
+                    hit.Width / _dpiX,
+                    hit.Height / _dpiY));
                 WindowHoverBorder.Visibility = Visibility.Visible;
-                WindowHoverBorder.Margin = new Thickness((hit.Left - _virtPhys.Left) / _dpiX, (hit.Top - _virtPhys.Top) / _dpiY, 0, 0);
-                WindowHoverBorder.Width = hit.Width / _dpiX;
-                WindowHoverBorder.Height = hit.Height / _dpiY;
+                WindowHoverBorder.Margin = new Thickness(clampedHover.Left, clampedHover.Top, 0, 0);
+                WindowHoverBorder.Width = clampedHover.Width;
+                WindowHoverBorder.Height = clampedHover.Height;
             }
             else WindowHoverBorder.Visibility = Visibility.Collapsed;
             RootGrid.Cursor = Cursors.Hand;
@@ -1551,10 +1556,19 @@ public partial class CaptureOverlayWindow : Window
         SizeBadge.Visibility = Visibility.Collapsed;
         SetHandlesVisibility(Visibility.Collapsed);
 
-        int physX = _virtPhys.Left + (int)Math.Round(_selectionDip.Left * _dpiX);
-        int physY = _virtPhys.Top + (int)Math.Round(_selectionDip.Top * _dpiY);
-        int physW = ((int)Math.Round(_selectionDip.Width * _dpiX)) & ~1;
-        int physH = ((int)Math.Round(_selectionDip.Height * _dpiY)) & ~1;
+        int rawLeft = _virtPhys.Left + (int)Math.Round(_selectionDip.Left * _dpiX);
+        int rawTop = _virtPhys.Top + (int)Math.Round(_selectionDip.Top * _dpiY);
+        int rawRight = _virtPhys.Left + (int)Math.Round(_selectionDip.Right * _dpiX);
+        int rawBottom = _virtPhys.Top + (int)Math.Round(_selectionDip.Bottom * _dpiY);
+
+        int physX = Math.Clamp(rawLeft, _virtPhys.Left, Math.Max(_virtPhys.Left, _virtPhys.Right - 16));
+        int physY = Math.Clamp(rawTop, _virtPhys.Top, Math.Max(_virtPhys.Top, _virtPhys.Bottom - 16));
+        int clampedRight = Math.Clamp(rawRight, Math.Min(physX + 16, _virtPhys.Right), _virtPhys.Right);
+        int clampedBottom = Math.Clamp(rawBottom, Math.Min(physY + 16, _virtPhys.Bottom), _virtPhys.Bottom);
+        int physW = Math.Max(16, (clampedRight - physX) & ~1);
+        int physH = Math.Max(16, (clampedBottom - physY) & ~1);
+        if (physX + physW > _virtPhys.Right) physW = Math.Max(16, (_virtPhys.Right - physX) & ~1);
+        if (physY + physH > _virtPhys.Bottom) physH = Math.Max(16, (_virtPhys.Bottom - physY) & ~1);
 
         var s = SettingsService.Current;
         s.LastRegionX = physX;
