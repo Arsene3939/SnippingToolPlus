@@ -35,7 +35,24 @@
                     </Grid.ColumnDefinitions>
 
                     <!-- PlaybackViewLeftTools: +新增, [📷|🎥] CaptureModeToggleSwitch, Mode ComboBox, Delay ComboBox, FPS ComboBox, TrimButton -->
-                    <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
+                    <Grid Grid.Column="0" VerticalAlignment="Center">
+                        <!-- Temporary back navigation shown while editing a frame captured from video -->
+                        <StackPanel x:Name="ExtractedFrameLeftPanel" Visibility="Collapsed"
+                                    Orientation="Horizontal" VerticalAlignment="Center">
+                            <Button x:Name="BackToVideoButton" Style="{StaticResource AppBarIconButton}"
+                                    Click="BackToVideoBtn_Click" ToolTip="返回影片 (Esc)">
+                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                    <TextBlock Text="&#xE72B;" FontFamily="{StaticResource IconFont}" FontSize="14"
+                                               VerticalAlignment="Center" Margin="0,0,7,0"/>
+                                    <TextBlock Text="返回影片" FontSize="13" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                                </StackPanel>
+                            </Button>
+                            <Border Width="1" Height="20" Background="{StaticResource BorderSubtleBrush}" Margin="10,0"/>
+                            <TextBlock x:Name="ExtractedFrameBarLabel" Text="影格" FontSize="12.5"
+                                       Foreground="{StaticResource TextSecondaryBrush}" VerticalAlignment="Center"/>
+                        </StackPanel>
+
+                        <StackPanel x:Name="PlaybackLeftToolsPanel" Orientation="Horizontal" VerticalAlignment="Center">
                         <!-- newCaptureButton -->
                         <Button x:Name="NewCaptureButton" Style="{StaticResource WinUIButton}"
                                 Click="NewRecordBtn_Click" ToolTip="新增擷取 / 錄製 (Ctrl+N)">
@@ -158,13 +175,14 @@
                         </Button>
                         <Button x:Name="ExportFrameButton" Visibility="Collapsed" Style="{StaticResource AppBarIconButton}"
                                 Margin="4,0,0,0" Click="ExportCurrentFrameBtn_Click"
-                                ToolTip="匯出目前預覽的影格為圖片（播放中無法使用）">
+                                ToolTip="擷取目前預覽的影格至編輯畫面（播放中無法使用）">
                             <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                                 <TextBlock Text="&#xE722;" FontFamily="{StaticResource IconFont}" FontSize="14" VerticalAlignment="Center" Margin="0,0,7,0"/>
-                                <TextBlock Text="匯出此幀" FontSize="13" VerticalAlignment="Center"/>
+                                <TextBlock Text="擷取此幀" FontSize="13" VerticalAlignment="Center"/>
                             </StackPanel>
                         </Button>
-                    </StackPanel>
+                        </StackPanel>
+                    </Grid>
 
                     <!-- MiddleToolsPanel: Native Snipping Tool Screenshot Annotation Tools (Pen, Highlighter, Eraser, Colors, Undo/Redo) -->
                     <StackPanel x:Name="AnnotationToolbar" Grid.Column="1" Visibility="Collapsed"
@@ -316,10 +334,10 @@
                     <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
                         <Button x:Name="TrimExportFrameBtn" Style="{StaticResource AppBarIconButton}"
                                 Margin="0,0,6,0" Click="ExportCurrentFrameBtn_Click"
-                                ToolTip="匯出目前預覽的影格為圖片（播放中無法使用）">
+                                ToolTip="擷取目前預覽的影格至編輯畫面（播放中無法使用）">
                             <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                                 <TextBlock Text="&#xE722;" FontFamily="{StaticResource IconFont}" FontSize="14" VerticalAlignment="Center" Margin="0,0,6,0"/>
-                                <TextBlock Text="匯出此幀" FontSize="12.5" VerticalAlignment="Center"/>
+                                <TextBlock Text="擷取此幀" FontSize="12.5" VerticalAlignment="Center"/>
                             </StackPanel>
                         </Button>
 
